@@ -9,3 +9,10 @@
 ^design$
 ^sim$
 ^\.claude$
+^analyses$
+^BB_SSL$
+^Presentations$
+^manuscript$
+^outputs$
+^CLAUDE\.md$
+^\.renvignore$

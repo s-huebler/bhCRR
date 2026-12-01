@@ -20,10 +20,10 @@ later E-steps use the theta_update rule's value.}
 \value{
 A data frame with one row per (s0, theta):
 \describe{
-\item{lambda0, lambda_star0}{1/s0 and lambda*_theta(0).}
+\item{lambda0, lambda_star0}{1/s0 and \verb{lambda*_theta(0)}.}
 \item{frac_convex}{share of coordinates with
 lambda0 - lambda1 <= 2 sqrt(H_jj).}
-\item{n_enter_kkt}{coordinates with |U_j| > lambda*\emph{theta(0), i.e.
+\item{n_enter_kkt}{coordinates with |U_j| > \verb{lambda*_theta(0)}, i.e.
 KKT violators at \code{curv$beta}. Zero means \code{curv$beta} is
 exactly a fixed point of the M-step. When positive it says how many
 coefficients the next M-step will push off zero (the lasso support it
@@ -31,7 +31,7 @@ returns can differ, as in any screening rule).}
 \item{n_enter_mode}{coordinates with |U_j| > Delta_j: those whose
 coordinate-wise global mode is away from zero.}
 \item{delta_med}{median threshold Delta_j.}
-\item{zero_gap_med}{zero gap delta}{c+} at the median H_jj (NA when the
+\item{zero_gap_med}{zero gap \verb{delta_\{c+\}} at the median H_jj (NA when the
 median coordinate is concave).}
 \item{curv_factor_bound}{median of exp(-zero_gap_j * range_j): a
 worst-case lower bound on the fraction of curvature left at the zero

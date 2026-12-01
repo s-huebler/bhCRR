@@ -27,11 +27,17 @@ export(update_betas)
 export(update_mixture_prob)
 export(wolbers_c)
 importFrom(Rcpp,sourceCpp)
-importFrom(fastcmprsk,Crisk)
-importFrom(fastcmprsk,fastCrrp)
-importFrom(rsample,assessment)
-importFrom(rsample,vfold_cv)
+importFrom(fastcmprsk,
+  Crisk,
+  fastCrrp
+)
+importFrom(rsample,
+  assessment,
+  vfold_cv
+)
 importFrom(stats,quantile)
-importFrom(survival,Surv)
-importFrom(survival,survfit)
+importFrom(survival,
+  Surv,
+  survfit
+)
 useDynLib(bhCRR, .registration = TRUE)

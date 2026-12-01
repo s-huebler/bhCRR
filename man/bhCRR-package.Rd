@@ -19,5 +19,10 @@ Useful links:
 \author{
 \strong{Maintainer}: Sophia Huebler \email{sophhuebler@gmail.com}
 
+Authors:
+\itemize{
+  \item Sophia Huebler \email{sophhuebler@gmail.com}
+}
+
 }
 \keyword{internal}
