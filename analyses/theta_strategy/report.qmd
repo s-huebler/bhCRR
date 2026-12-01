@@ -1,0 +1,681 @@
+---
+title: "Theta update rules and model collapse from null initializations"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+params:
+  preset: "test"
+  scenario: "independence.02"
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r}
+#| label: setup
+#| include: false
+.find_root <- function(p = getwd()) {
+  repeat {
+    d <- file.path(p, "DESCRIPTION")
+    if (file.exists(d) && any(grepl("^Package:\\s*bhCRR", readLines(d, warn = FALSE))))
+      return(p)
+    if (identical(dirname(p), p)) stop("bhCRR repo root not found above ", getwd())
+    p <- dirname(p)
+  }
+}
+knitr::opts_knit$set(root.dir = .find_root())
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 12)
+```
+
+```{r}
+#| label: load
+library(tidyverse)
+source("analyses/theta_strategy/R/summarise.R")   # .ts_pip, .ts_slab_threshold
+
+theme_set(theme_minimal(base_size = 11) +
+          theme(panel.grid.minor = element_blank(),
+                strip.text = element_text(face = "bold")))
+
+run_dir <- file.path("analyses/theta_strategy/results", params$scenario,
+                     params$preset, "runs")
+files   <- list.files(run_dir, pattern = "\\.rds$", full.names = TRUE)
+stopifnot(length(files) > 0)
+runs <- lapply(files, readRDS)
+
+# Every run file must come from one design (scenario, p, grid, ...). Files from
+# two designs in one folder (e.g. p = 1000 and p = 5000) would be pooled silently.
+n_designs <- length(unique(lapply(runs, \(r) r$meta$design)))
+if (n_designs > 1)
+  stop("Run files in ", run_dir, " come from ", n_designs, " different designs ",
+       "(for example different p). Move the old files out of that folder.")
+
+cfg   <- runs[[1]]$meta$config
+n_obs <- runs[[1]]$meta$n
+truth <- runs[[1]]$meta$truth
+
+rule_lv <- c("count", "expected", "expected_clamp")
+tidy_cells <- function(d) {
+  if (is.null(d) || !nrow(d)) return(d)
+  d |> mutate(rule = factor(rule, levels = rule_lv),
+              b    = droplevels(factor(paste("b =", b_label),
+                                       levels = c("b = 1", "b = p"))),
+              s0   = factor(s0))
+}
+fits  <- bind_rows(map(runs, "fits"))  |> tidy_cells()
+paths <- bind_rows(map(runs, "paths")) |> tidy_cells()
+coefs <- bind_rows(map(runs, "coefs")) |> tidy_cells()
+refs  <- bind_rows(map(runs, "refs"))
+
+# grid layout: rows b, columns s0, shared axes
+facets <- facet_grid(b ~ s0, labeller = labeller(s0 = label_both))
+# same layout, but every panel gets its own axes
+facets_free <- function(scales) {
+  facet_wrap(vars(b, s0), ncol = nlevels(fits$s0), scales = scales,
+             labeller = labeller(s0 = label_both))
+}
+
+# Fits converge at different iterations. Pad each run to the longest run in
+# its cell by carrying its last value forward, so a summary across runs at
+# iteration t is over every run, not over the shrinking set still iterating.
+pad_paths <- function(d, cols) {
+  grid <- d |>
+    group_by(rule, b, s0) |>
+    mutate(max_iter = max(iter)) |>
+    ungroup() |>
+    distinct(rule, b, s0, run_id, max_iter) |>
+    mutate(iter = map(max_iter, \(m) 0:m)) |>
+    unnest(iter) |>
+    select(-max_iter)
+  grid |>
+    left_join(select(d, rule, b, s0, run_id, iter, all_of(cols)),
+              by = c("rule", "b", "s0", "run_id", "iter")) |>
+    arrange(rule, b, s0, run_id, iter) |>
+    group_by(rule, b, s0, run_id) |>
+    fill(all_of(cols), .direction = "down") |>
+    ungroup()
+}
+
+# |beta| grid for PIP curves: covers every fitted coefficient
+x_grid <- seq(0, max(1, abs(coefs$beta_hat), na.rm = TRUE), length.out = 300)
+pip_curves <- function(th) {
+  th |>
+    mutate(s0n = as.numeric(as.character(s0))) |>
+    crossing(abs_beta = x_grid) |>
+    mutate(pip = .ts_pip(abs_beta, s0n, cfg$s1, theta))
+}
+pts_all <- coefs |>
+  filter(beta_hat != 0) |>
+  mutate(abs_beta = abs(beta_hat), pip = pip_final)
+
+# Slab threshold at the TRUE sparsity (collapse.tex):
+#   |beta|* = log( (lambda0/lambda1) (1 - theta)/theta ) / (lambda0 - lambda1),
+#   lambda_k = 1/s_k, theta = (number of true actives) / p.
+# Depends on s0 (and s1) only, so the same line is drawn in both b rows.
+theta_true <- length(truth) / cfg$p
+true_thr <- tibble(s0 = factor(levels(fits$s0), levels = levels(fits$s0))) |>
+  mutate(xint = .ts_slab_threshold(as.numeric(as.character(s0)), cfg$s1, theta_true))
+true_thr_line <- geom_vline(data = true_thr, aes(xintercept = xint),
+                            linetype = 3, colour = "grey25", inherit.aes = FALSE)
+
+# Fixed colours so a plot that shows only some rules keeps the same mapping.
+rule_col <- c(count = "#F8766D", expected = "#00BA38", expected_clamp = "#619CFF")
+```
+
+Preset **`r params$preset`**: `r length(files)` datasets from
+`r cfg$scenario_file`, p = `r cfg$p`, n = `r n_obs`, `r length(truth)`
+true actives, s1 = `r cfg$s1`, theta0 = `r cfg$theta0`, a =
+`r cfg$theta_a`, maxit = `r cfg$maxit`. Every fit starts from beta = 0
+on the full data.
+
+# Timing and convergence
+
+```{r}
+#| label: timing
+fits |>
+  group_by(rule, b, s0) |>
+  summarise(mean_sec    = mean(seconds),
+            max_sec     = max(seconds),
+            mean_iter   = mean(n_iter),
+            converged   = mean(conv),
+            theta_final = median(theta_final),
+            .groups = "drop") |>
+  knitr::kable(digits = c(rep(2, 7), 6))
+
+tibble(per_dataset_sec = map_dbl(runs, \(r) r$meta$seconds)) |>
+  summarise(datasets = n(), mean_sec = mean(per_dataset_sec),
+            max_sec = max(per_dataset_sec)) |>
+  knitr::kable(digits = 1)
+```
+
+# Analytic slab thresholds
+
+\|beta\|\* is the coefficient size at which P(slab \| beta) = 0.5. The
+columns are theta values the rules can reach from a null start: theta0;
+the first update under the expected rules (fixed by theta0, s0 and s1
+alone, before the data enters); the count rule when the support is
+exactly the true actives; and the floors (count with an empty support,
+and the 0.001 clamp).
+
+```{r}
+#| label: thresholds
+p  <- cfg$p; s1 <- cfg$s1; a <- cfg$theta_a; th0 <- cfg$theta0; k <- length(truth)
+q0 <- function(s0) th0 * (s0 / s1) / (th0 * s0 / s1 + 1 - th0)  # PIP at beta = 0
+thr <- .ts_slab_threshold
+
+b_val <- 1   # theta ~ Beta(a, b); the b = p arm was dropped
+
+tibble(s0 = as.numeric(levels(fits$s0))) |>
+  mutate(lambda_spike = 1 / (n_obs * s0),
+         theta0       = thr(s0, s1, th0),
+         exp_step1    = thr(s0, s1, (p * q0(s0) + a - 1) / (p + a + b_val - 2)),
+         count_k      = thr(s0, s1, (a + k) / (a + b_val + p)),
+         count_floor  = thr(s0, s1, a / (a + b_val + p)),
+         clamp_floor  = thr(s0, s1, 0.001)) |>
+  knitr::kable(digits = 3)
+
+summary(abs(runs[[1]]$coefs$beta_true[runs[[1]]$coefs$true_active]))
+```
+
+# Outcome class
+
+Each fit is classified at its final beta and `fit$theta`. A nonzero
+coefficient is slab when P(slab \| beta) \>= 0.5 and spike otherwise.
+
+-   **null**: no nonzero coefficients
+-   **collapsed**: nonzero coefficients, none in the slab (the fit is a
+    lasso with the spike penalty)
+-   **escaped: mostly spike**: some slab coefficients, but at most half
+    of the nonzero set
+-   **escaped: mostly slab**: more than half of the nonzero set in the
+    slab
+-   **escaped: all slab**: every nonzero coefficient in the slab
+
+```{r}
+#| label: outcome
+outcome_lv  <- c("null", "collapsed", "escaped: mostly spike",
+                 "escaped: mostly slab", "escaped: all slab", "error")
+outcome_col <- c("null"                  = "grey75",
+                 "collapsed"             = "#D55E00",
+                 "escaped: mostly spike" = "#C6DBEF",
+                 "escaped: mostly slab"  = "#6BAED6",
+                 "escaped: all slab"     = "#08519C",
+                 "error"                 = "black")
+
+fits |>
+  mutate(outcome5 = case_when(
+    !is.na(error)    ~ "error",
+    n_nonzero == 0   ~ "null",
+    n_slab == 0      ~ "collapsed",
+    n_spike == 0     ~ "escaped: all slab",
+    n_slab / n_nonzero > 0.5 ~ "escaped: mostly slab",
+    TRUE             ~ "escaped: mostly spike"),
+    outcome5 = factor(outcome5, levels = outcome_lv)) |>
+  count(rule, b, s0, outcome5) |>
+  group_by(rule, b, s0) |> mutate(prop = n / sum(n)) |> ungroup() |>
+  ggplot(aes(rule, prop, fill = outcome5)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = outcome_col, drop = TRUE, name = NULL) +
+  facets +
+  labs(x = NULL, y = "proportion of datasets") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+# Trajectories
+
+## Mixing probability
+
+Thin lines are individual datasets; the thick line is the geometric mean
+across datasets (the mean of log theta, matching the log axis).
+Iteration 0 is theta0. A run that converged early is carried forward at
+its final theta for the mean, so the mean is over all datasets at every
+iteration. The log axis is what separates expected (theta decaying
+toward 0) from expected_clamp (held at 0.001); on a linear axis both sit
+at 0. The x axis is free in each panel because the number of EM
+iterations differs a lot between cells. The dotted black line is the
+true sparsity, theta = `r length(truth)` / `r cfg$p` =
+`r round(length(truth) / cfg$p, 3)`.
+
+```{r}
+#| label: theta-path
+#| fig-height: 6
+theta_long <- bind_rows(
+  paths |> filter(iter == 1) |>
+    transmute(run_id, rule, b, s0, iter = 0L, theta = theta_used),
+  paths |> transmute(run_id, rule, b, s0, iter, theta = theta_next))
+
+# Geometric mean: the average on the log scale the axis is drawn on.
+theta_mean <- pad_paths(theta_long, "theta") |>
+  group_by(rule, b, s0, iter) |>
+  summarise(theta = exp(mean(log(theta))), .groups = "drop")
+
+ggplot(theta_long, aes(iter, theta, colour = rule)) +
+  geom_hline(yintercept = theta_true, linetype = 3, colour = "black") +
+  geom_line(aes(group = interaction(run_id, rule)), alpha = 0.25, linewidth = 0.3) +
+  geom_line(data = theta_mean, linewidth = 1.2) +
+  scale_y_log10() +
+  facets_free("free_x") +
+  labs(y = "theta (log scale)", x = "EM iteration")
+```
+
+## Nonzero and slab counts
+
+The y axis is a number of predictors, out of p = `r cfg$p`. The solid
+line is how many coefficients are nonzero after each iteration's M-step;
+the dashed line is how many of those are in the slab, classified at the
+theta that iteration produced (the same rule as the outcome classes).
+The vertical gap between the two lines is the number of nonzero
+coefficients estimated under the spike penalty, i.e. the part of the fit
+that is behaving like a plain lasso. Lines are medians across datasets
+and the shaded bands are the 25th to 75th percentiles, with converged
+runs carried forward as above. The dotted horizontal line marks the
+`r length(truth)` true actives.
+
+```{r}
+#| label: slab-path
+#| fig-height: 6
+counts <- bind_rows(
+  paths |> filter(iter == 1) |>
+    transmute(run_id, rule, b, s0, iter = 0L, n_nonzero = 0L, n_slab = 0L),
+  paths |> select(run_id, rule, b, s0, iter, n_nonzero, n_slab))
+
+counts_sum <- pad_paths(counts, c("n_nonzero", "n_slab")) |>
+  pivot_longer(c(n_nonzero, n_slab), names_to = "count", values_to = "value") |>
+  mutate(count = recode(count, n_nonzero = "nonzero", n_slab = "slab")) |>
+  group_by(rule, b, s0, iter, count) |>
+  summarise(med = median(value),
+            q25 = quantile(value, 0.25),
+            q75 = quantile(value, 0.75), .groups = "drop")
+
+ggplot(counts_sum, aes(iter, med, colour = rule)) +
+  geom_hline(yintercept = length(truth), linetype = 3, colour = "grey50") +
+  geom_ribbon(aes(ymin = q25, ymax = q75, fill = rule,
+                  group = interaction(rule, count)),
+              alpha = 0.08, colour = NA) +
+  geom_line(aes(linetype = count)) +
+  scale_linetype_manual(values = c(nonzero = "solid", slab = "dashed")) +
+  facets_free("free") +
+  guides(fill = "none") +
+  labs(y = "number of predictors", x = "EM iteration", linetype = NULL)
+```
+
+# Distance to the reference spike lasso
+
+The reference is a LASSO with weight 1/s0 on every coefficient (penalty
+1/(n s0)), i.e. the fit a fully collapsed model reduces to. The y axis
+is the L2 distance between the SSL coefficient vector and the reference;
+0 means the SSL fit is the spike lasso.
+
+```{r}
+#| label: ref-distance
+fits |>
+  ggplot(aes(rule, l2_ref, colour = rule)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.5, size = 0.8) +
+  scale_colour_manual(values = rule_col) +
+  facet_grid(b ~ s0, scales = "free_y", labeller = labeller(s0 = label_both)) +
+  labs(x = NULL, y = "L2 distance to the reference spike lasso") +
+  guides(colour = "none") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+refs |>
+  group_by(s0) |>
+  summarise(ref_nonzero = mean(n_nonzero), ref_tp = mean(tp), ref_fp = mean(fp),
+            converged = mean(converged), c_test = mean(c_test)) |>
+  knitr::kable(digits = 3)
+```
+
+# Selection composition
+
+```{r}
+#| label: composition
+fits |>
+  group_by(rule, b, s0) |>
+  summarise(across(c(tp_slab, tp_spike, fp_slab, fp_spike), mean), .groups = "drop") |>
+  pivot_longer(c(tp_slab, tp_spike, fp_slab, fp_spike), names_to = "type") |>
+  mutate(type = factor(type, levels = c("fp_spike", "fp_slab", "tp_spike", "tp_slab"))) |>
+  ggplot(aes(rule, value, fill = type)) +
+  geom_col(width = 0.7) + facets +
+  labs(x = NULL, y = "mean count per fit") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+# Discrimination (Wolbers C-index)
+
+IPCW C-index of Wolbers et al. for the cause 1 linear predictor at the
+scenario-fixed horizon tau = (u_min + u_max)/2 = `r runs[[1]]$meta$tau`,
+the horizon the main simulation uses. `c_col` picks the data it is
+computed on: `"c_test"` is an independent dataset drawn from the same
+scenario with its own seed (one per replicate), `"c_train"` is the data
+the model was fit on, as in the main simulation. With p = `r cfg$p` the
+training value rewards overfitting, so the held-out value is the
+default. Each box is one rule at one s0 across the `r length(files)`
+replicates; points are the individual replicates. The dashed grey line
+is the mean C-index of the reference spike lasso at that s0, on the same
+data as the boxes.
+
+```{r}
+#| label: cindex-setup
+c_col   <- "c_test"     # or "c_train"
+c_label <- c(c_test = "C-index, independent test set",
+             c_train = "C-index, training data")[[c_col]]
+cdat <- fits |> mutate(c = .data[[c_col]])
+cref <- refs |>
+  group_by(s0) |>
+  summarise(c = mean(.data[[c_col]]), .groups = "drop") |>
+  mutate(s0 = factor(s0, levels = levels(fits$s0)))
+```
+
+## Rules side by side (dodged, jittered)
+
+```{r}
+#| label: cindex-dodge
+ggplot(cdat, aes(s0, c, colour = rule)) +
+  geom_boxplot(outlier.shape = NA, position = position_dodge(width = 0.8),
+               width = 0.7) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.15,
+                                             dodge.width = 0.8),
+             alpha = 0.6, size = 1) +
+  geom_errorbar(data = cref, aes(x = s0, ymin = c, ymax = c),
+                inherit.aes = FALSE, linetype = 2, colour = "grey40",
+                width = 0.9) +
+  scale_colour_manual(values = rule_col) +
+  facet_wrap(vars(b)) +
+  labs(x = "s0", y = c_label, colour = NULL)
+```
+
+## One panel per rule (facet_wrap)
+
+```{r}
+#| label: cindex-facet
+#| fig-height: 4
+ggplot(cdat, aes(s0, c, colour = rule)) +
+  geom_boxplot(outlier.shape = NA, width = 0.6) +
+  geom_jitter(width = 0.12, alpha = 0.6, size = 1) +
+  geom_errorbar(data = cref, aes(x = s0, ymin = c, ymax = c),
+                inherit.aes = FALSE, linetype = 2, colour = "grey40",
+                width = 0.7) +
+  scale_colour_manual(values = rule_col) +
+  facet_wrap(vars(b, rule), nrow = 1) +
+  guides(colour = "none") +
+  labs(x = "s0", y = c_label)
+```
+
+# Estimates for the true actives
+
+Grey points are the reference spike lasso for the same coefficient.
+
+```{r}
+#| label: true-actives
+#| fig-height: 7
+ta <- coefs |>
+  filter(true_active) |>
+  mutate(origin = factor(replace_na(origin, "zero"),
+                         levels = c("slab", "spike", "zero")))
+
+for (bb in levels(ta$b)) {
+  g <- ggplot(filter(ta, b == bb), aes(beta_true)) +
+    geom_abline(linetype = 2, colour = "grey60") +
+    geom_hline(yintercept = 0, colour = "grey80") +
+    geom_point(aes(y = beta_ref), colour = "grey70", size = 0.6) +
+    geom_point(aes(y = beta_hat, colour = origin), size = 0.9, alpha = 0.7) +
+    scale_colour_manual(values = c(slab = "#08519C", spike = "#D55E00",
+                                   zero = "grey40"), drop = FALSE) +
+    facet_grid(rule ~ s0, labeller = labeller(s0 = label_both)) +
+    labs(x = "true beta", y = "estimate", title = bb)
+  print(g)
+}
+
+ta |>
+  filter(origin != "zero") |>
+  group_by(rule, b, s0, origin) |>
+  summarise(n = n(), shrinkage = mean(abs(beta_hat) / abs(beta_true)),
+            .groups = "drop") |>
+  knitr::kable(digits = 2)
+```
+
+# Collapse multiplier over iterations (expected rules)
+
+For coefficient $j$ let
+
+$$
+r_j = \frac{\psi_1(\beta_j)}{\psi_0(\beta_j)}
+    = \frac{s_0}{s_1}\exp\!\left\{|\beta_j|\left(\frac{1}{s_0} - \frac{1}{s_1}\right)\right\}
+$$
+
+be the slab to spike density ratio, so that its inclusion probability is
+$p_j(\theta) = \theta r_j / \{\theta r_j + 1 - \theta\}$. With $a = 1$
+the expected update is
+$\theta^{(i+1)} = \sum_j p_j(\theta^{(i)}) / (p + b - 1)$, and the
+collapse multiplier from collapse.tex is
+
+$$
+M = \frac{\sum_{j=1}^{p} r_j}{p + b - 1},
+$$
+
+the slope of that update at $\theta = 0$. $M$ depends only on the
+current coefficients, not on $\theta$, so it answers one question at
+each iteration: if $\theta$ were small, would the next update shrink it
+further? $M < 1$ ($\log M$ below the dashed line at 0) means yes:
+$\theta = 0$ is a stable fixed point at these coefficients and the fit
+is being pulled toward collapse. $M > 1$ means $\theta = 0$ is unstable,
+so a small $\theta$ would grow, but it does not say how far; one large
+coefficient is enough to push $M$ far above 1.
+
+Each line is one dataset, coloured by that fit's final outcome class
+(null, collapsed, escaped; see Outcome class). $\log M$ at iteration $i$
+is evaluated at the coefficients the E-step of iteration $i$ saw, so
+iteration 1 is the null start, $\beta = 0$, where every $r_j = s_0/s_1$.
+Only the expected rules are shown, because the count update does not
+depend on $M$. For expected_clamp, a fit with $\log M$ below 0 is held
+up by the 0.001 floor alone.
+
+```{r}
+#| label: m-path
+#| fig-height: 5
+outcome3_col <- c(null = "grey60", collapsed = "#D55E00", escaped = "#08519C")
+
+paths |>
+  filter(rule %in% c("expected", "expected_clamp")) |>
+  left_join(select(fits, run_id, rule, b, s0, outcome),
+            by = c("run_id", "rule", "b", "s0")) |>
+  ggplot(aes(iter, log_M, colour = outcome,
+             group = interaction(run_id, rule))) +
+  geom_hline(yintercept = 0, linetype = 2, colour = "grey50") +
+  geom_line(alpha = 0.7) +
+  scale_colour_manual(values = outcome3_col, name = "final outcome") +
+  facet_grid(rule + b ~ s0, scales = "free",
+             labeller = labeller(s0 = label_both)) +
+  labs(x = "EM iteration", y = "log M")
+```
+
+# PIP curves
+
+Each curve is P(slab \| beta) as a function of \|beta\| at a fit's final
+theta. The curve is not fitted to the points; it is drawn over a fixed
+\|beta\| grid, so it extends past the largest estimate. Points are the
+fitted nonzero coefficients (filled for true actives, open for nulls). A
+curve with no points on its rising part shows how large a coefficient
+would have to be to enter the slab, a size no fitted coefficient
+reached. Under the expected rule a collapsed theta puts that crossing
+far to the right, so the curve is flat at 0 across the whole grid. Under
+expected_clamp theta is held at 0.001, which puts the crossing at the
+clamp_floor threshold in the table above. Where the expected rule's
+theta never fell below 0.001 the clamp never acted, the two fits are
+identical, and the expected_clamp curve is drawn over the expected one
+(the semi-transparent blue over green reads as teal).
+
+The dotted vertical line is the slab threshold at the true sparsity,
+theta = `r length(truth)` / `r cfg$p` =
+`r round(length(truth) / cfg$p, 3)`, from collapse.tex: \|beta\|\* =
+log((lambda0/lambda1)(1 - theta)/theta) / (lambda0 - lambda1) with
+lambda_k = 1/s_k. It is
+`r paste0(sprintf("%.3f", true_thr$xint), " at s0 = ", levels(fits$s0), collapse = " and ")`.
+It is where the curve would cross 0.5 if theta were estimated exactly
+right, and it is a reference only; each point is still classified at its
+own fit's theta.
+
+## One dataset
+
+```{r}
+#| label: pip-curves
+#| fig-height: 6
+r1 <- min(fits$run_id)
+
+fits |>
+  filter(run_id == r1, !is.na(theta_final)) |>
+  select(rule, b, s0, theta = theta_final) |>
+  pip_curves() |>
+  ggplot(aes(abs_beta, pip, colour = rule)) +
+  geom_line() +
+  geom_hline(yintercept = 0.5, linetype = 2, colour = "grey60") +
+  true_thr_line +
+  geom_point(data = filter(pts_all, run_id == r1),
+             aes(shape = true_active), alpha = 0.7) +
+  scale_shape_manual(values = c(`TRUE` = 19, `FALSE` = 1)) +
+  facets +
+  labs(x = "|beta|", y = "P(slab | beta) at final theta",
+       title = paste("run", r1))
+```
+
+## All datasets, one curve per rule
+
+One curve per rule, drawn at the median final theta across datasets.
+Points are every nonzero coefficient from every dataset, each at its own
+dataset's final theta, so their scatter around the curve shows how much
+theta varies between datasets.
+
+```{r}
+#| label: pip-pooled
+#| fig-height: 6
+fits |>
+  filter(!is.na(theta_final)) |>
+  group_by(rule, b, s0) |>
+  summarise(theta = median(theta_final), .groups = "drop") |>
+  pip_curves() |>
+  ggplot(aes(abs_beta, pip, colour = rule)) +
+  geom_point(data = pts_all, aes(shape = true_active), alpha = 0.25, size = 0.9) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 0.5, linetype = 2, colour = "grey60") +
+  true_thr_line +
+  scale_shape_manual(values = c(`TRUE` = 19, `FALSE` = 1)) +
+  facets +
+  labs(x = "|beta|", y = "P(slab | beta) at final theta")
+```
+
+## All datasets, one curve per dataset
+
+```{r}
+#| label: pip-per-run
+#| fig-height: 6
+fits |>
+  filter(!is.na(theta_final)) |>
+  select(run_id, rule, b, s0, theta = theta_final) |>
+  pip_curves() |>
+  ggplot(aes(abs_beta, pip, colour = rule)) +
+  geom_line(aes(group = interaction(run_id, rule)), alpha = 0.5, linewidth = 0.4) +
+  geom_point(data = pts_all, aes(shape = true_active), alpha = 0.25, size = 0.9) +
+  geom_hline(yintercept = 0.5, linetype = 2, colour = "grey60") +
+  true_thr_line +
+  scale_shape_manual(values = c(`TRUE` = 19, `FALSE` = 1)) +
+  facets +
+  labs(x = "|beta|", y = "P(slab | beta) at final theta")
+```
+
+# Warnings
+
+```{r}
+#| label: warnings
+fits |>
+  filter(n_warnings > 0) |>
+  select(run_id, rule, b, s0, n_warnings, warnings) |>
+  knitr::kable()
+```
+
+# Autotune on one dataset
+
+What the tuning pipeline, as currently implemented, would choose for one
+of these datasets. This calls `fit_bhcrr()` from `sim/R/fit.r` exactly
+as `run_one()` does, so it is the main simulation's path, not this
+study's:
+
+1.  an untuned fit at ss = (0.04, 0.6) from the `LASSO_cv` initializer
+    (not a null start), used by the preflight to estimate theta;
+2.  `bhcrr_autotune()`: preflight grid, then the full `bhcrr_cv()` (10
+    folds x 2 repeats) scored by the Wolbers C-index at tau = (u_min +
+    u_max)/2, with up to one grid widening;
+3.  a final refit at the chosen (s0, s1).
+
+Fit settings are `fit.r`'s mirrored defaults: theta0 = 0.5, Beta(1, 1),
+`theta_update = "count"`. Set `at_rule` to run the same pipeline under
+another rule. The fitting chunk is cached, so it only reruns when its
+code changes (including `at_run_id` and `at_rule`, which live inside
+it); set `run_autotune <- FALSE` to skip the whole section.
+
+```{r}
+#| label: autotune-setup
+#run_autotune <- TRUE
+```
+
+```{r}
+#| label: autotune-load
+##| eval: !expr run_autotune
+# Not cached: the bhcrr_autotune / bhcrr_cv print methods need bhCRR attached
+# even when the fit below is restored from the cache.
+# source("analyses/theta_strategy/R/setup.R")
+# ts_bootstrap()   # bhCRR + sim/R (fit_bhcrr, scenario_from_file, sim_data)
+```
+
+```{r}
+#| label: autotune-one
+##| cache: true
+##| eval: !expr run_autotune
+# at_run_id <- 1L          # which replicate's dataset
+# at_rule   <- "count"     # "count" (fit.r default), "expected", "expected_clamp"
+# 
+# at_scenario <- scenario_from_file(cfg$scenario_file)
+# at_dat      <- ts_dataset(at_scenario, cfg$p, at_run_id)
+# 
+# # control = NULL builds fit.r's default control. For another rule, pass a
+# # control that differs only in theta_update; fit_bhcrr fills in the rest
+# # (mirrored fit_args, LASSO_cv lambda path, eval_time).
+# at_control <- if (identical(at_rule, "count")) NULL else
+#   bhcrr_cv_control(nfolds = 10L, ncv = 2L, init_method = "LASSO_cv",
+#                    parallel = FALSE,
+#                    fit_args = list(theta_update = at_rule))
+# 
+# at_t0 <- proc.time()[["elapsed"]]
+# tuned <- fit_bhcrr(at_dat$x, at_dat$y, at_scenario, run_id = at_run_id,
+#                    control = at_control)
+# at_secs <- proc.time()[["elapsed"]] - at_t0
+```
+
+```{r}
+#| label: autotune-report
+##| eval: !expr run_autotune
+# cat(sprintf("run %d, theta_update = %s, %.1f min total\n",
+#             at_run_id, at_rule, at_secs / 60))
+# print(unlist(tuned$timing))
+# 
+# print(tuned$autotune$preflight)
+# print(tuned$autotune)
+# print(tuned$autotune$cv)
+# 
+# # The chosen fit, summarised the same way as the grid fits above
+# ff     <- tuned$fit
+# bt     <- as.numeric(ff$coefficients$Estimate)
+# nz     <- which(bt != 0)
+# pip_ff <- .ts_pip(bt, ff$ss[1], ff$ss[2], ff$theta)
+# slab   <- nz[pip_ff[nz] >= 0.5]
+# tibble(s0 = ff$ss[1], s1 = ff$ss[2], theta = ff$theta, conv = ff$conv,
+#        n_nonzero = length(nz), n_slab = length(slab),
+#        tp = sum(nz %in% at_dat$truth), fp = sum(!nz %in% at_dat$truth),
+#        tp_slab = sum(slab %in% at_dat$truth), fp_slab = sum(!slab %in% at_dat$truth),
+#        slab_threshold = .ts_slab_threshold(ff$ss[1], ff$ss[2], ff$theta)) |>
+#   knitr::kable(digits = 4)
+# 
+# # CV score for every grid pair tried (final attempt); atomic columns only
+# tun <- as.data.frame(tuned$autotune$tuning)
+# knitr::kable(tun[vapply(tun, is.atomic, logical(1))], digits = 4)
+```

@@ -37,9 +37,12 @@
 #'   \eqn{(a + \|\hat{\beta}\|_0) / (a + b + p)}.
 #'   \code{"expected"}: EM posterior-mode update
 #'   \eqn{(\sum_j p_j + a - 1) / (p + a + b - 2)}.
-#'   \code{"expected_clamp"}: \code{"expected"} floored at \code{0.001}
-#'   (analogous to \code{BhGLM::update.ptheta.group()}, which clamps to
-#'   \eqn{[0.01, 0.99]}; here there is no upper clamp).
+#'   \code{"expected_clamp"}: \code{"expected"} floored at
+#'   \code{theta_floor} (analogous to \code{BhGLM::update.ptheta.group()},
+#'   which clamps to \eqn{[0.01, 0.99]}; here there is no upper clamp).
+#' @param theta_floor Numeric in \code{(0, 1)}. Lower bound on \eqn{\theta}
+#'   under \code{theta_update = "expected_clamp"}; ignored by the other
+#'   rules. Default \code{0.001}. Use \code{0.01} to match BhGLM.
 #' @param maxit Integer. Maximum number of EM iterations. Default \code{50}.
 #' @param epsilon Numeric. Convergence threshold. After at least 5 EM
 #'   iterations the loop stops when (a)
@@ -101,7 +104,9 @@
 #'       The trajectory of \eqn{\theta}: first entry is \code{initial_sparsity};
 #'       subsequent entries are the values after each M-step update.}
 #'     \item{\code{$theta_update}}{Character. The \code{theta_update} rule used:
-#'       \code{"count"} or \code{"expected"}.}
+#'       \code{"count"}, \code{"expected"} or \code{"expected_clamp"}.}
+#'     \item{\code{$theta_floor}}{Numeric. The \code{theta_floor} used
+#'       (only binding under \code{"expected_clamp"}).}
 #'   }
 #'
 #' @seealso \code{\link{predict.ssl_psdh}}, \code{\link{update_betas}},
@@ -130,6 +135,7 @@ fit_ssl_psdh <- function(x, y,
                          theta_a = 1,
                          theta_b = ncol(x),
                          theta_update = c("count", "expected", "expected_clamp"),
+                         theta_floor = 0.001,
                          maxit = 50,
                          epsilon = 1e-04,
                          init = NULL,
@@ -264,7 +270,8 @@ fit_ssl_psdh <- function(x, y,
       current_theta <- update_mixture_prob(pips = current_inclusion_probs,
                                            betas = current_betas,
                                            a = theta_a, b = theta_b,
-                                           theta_update = theta_update)
+                                           theta_update = theta_update,
+                                           theta_floor = theta_floor)
       theta_path <- c(theta_path, current_theta)
 
       betas_path[,iter+1] <- current_betas
@@ -348,6 +355,7 @@ fit_ssl_psdh <- function(x, y,
     ret$theta       <- current_theta
     ret$theta_path  <- theta_path
     ret$theta_update <- theta_update
+    ret$theta_floor  <- theta_floor
 
     class(ret) <- "ssl_psdh"
     return(ret)

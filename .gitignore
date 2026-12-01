@@ -17,3 +17,4 @@ analyses/**/*.rds
 src/*.o
 src/*.so
 .claude/
+.claude/skills/*-paper/

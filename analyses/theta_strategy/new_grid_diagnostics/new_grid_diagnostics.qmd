@@ -1,0 +1,392 @@
+---
+title: "Curvature-aware s0 grid diagnostics for the Fine-Gray SSL"
+subtitle: "independence.02, p = 5000"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+params:
+  scenario: "independence.02"
+  p: 5000
+  n_runs: 20
+  s1: 0.5
+  theta0: 0.5
+  theta_a: 1
+  theta_b: 1
+editor:
+  markdown:
+    wrap: 72
+---
+
+```{r}
+#| label: setup
+#| include: false
+.find_root <- function(p = getwd()) {
+  repeat {
+    d <- file.path(p, "DESCRIPTION")
+    if (file.exists(d) && any(grepl("^Package:\\s*bhCRR", readLines(d, warn = FALSE))))
+      return(p)
+    if (identical(dirname(p), p)) stop("bhCRR repo root not found above ", getwd())
+    p <- dirname(p)
+  }
+}
+knitr::opts_knit$set(root.dir = .find_root())
+knitr::opts_chunk$set(message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 4.5)
+```
+
+```{r}
+#| label: load
+source("analyses/theta_strategy/R/setup.R")   # ts_bootstrap, ts_dataset
+ts_bootstrap()
+scenario <- scenario_from_file(file.path("sim", "scenarios",
+                                         paste0(params$scenario, ".R")))
+
+# R/cv_grid_diagnostics2.r is new. load_sim() attaches bhCRR with
+# export_all = FALSE, so until devtools::document() adds the @export lines to
+# NAMESPACE the functions are only reachable through the namespace. Pull them
+# from there either way (this also brings two internal helpers).
+.ns <- asNamespace("bhCRR")
+# for (.f in c("bhcrr_fg_curvature", "bhcrr_fg_curvature_shift",
+#              "bhcrr_s0_bounds", "bhcrr_s0_sweep",
+#              ".ssl_lambda_star0", ".ssl_zero_gap"))
+#   assign(.f, get(.f, envir = .ns))
+
+.ssl_lambda_star0 <- bhCRR:::.ssl_lambda_star0
+.ssl_zero_gap     <- bhCRR:::.ssl_zero_gap
+
+p      <- params$p
+s1     <- params$s1
+lam1   <- 1 / s1
+runs   <- seq_len(params$n_runs)
+
+# The s0 grids currently in analyses/theta_strategy/run.R
+grid_test <- c(0.02, 0.025, 0.031, 0.038, 0.045, 0.05, 0.055, 0.06, 0.065)
+grid_full <- c(0.02, 0.031, 0.045, 0.05, 0.06)
+
+fmt <- function(v, d = 3) trimws(formatC(v, digits = d, format = "fg"))
+```
+
+## What is being computed
+
+In the linear model the coordinate-wise curvature of the loss is
+$\|X_j\|^2 = n$, so the SSL coordinate problem is concave exactly when
+$\lambda_0-\lambda_1 \le 2\sqrt n$ (Ročková and George 2018, Section
+2.1). That is the rule `s0_upper_range(n, s1)` in
+`R/cv_grid_diagnostics.r` encodes. In the Fine-Gray pseudo-likelihood
+the curvature in direction $j$ is
+
+$$
+H_{jj}(\beta)=\sum_{i:\,\epsilon_i=1}\operatorname{Var}_{\pi_i(\beta)}(x_j\mid R_i),
+\qquad \pi_{ik}(\beta)\propto w_{ik}e^{\eta_k},
+$$
+
+which depends on the whole linear predictor, including $\beta_j$ itself.
+Its infimum over $\beta$ is 0, so there is no $\beta$-free analog of
+$2\sqrt n$. What we can compute is $H_{jj}$ and the score $U_j$ at a
+point. At the null model both depend only on the data and the IPCW
+weights. `R/cv_grid_diagnostics2.r` turns them into four landmarks on
+the s0 axis (all with $\lambda = 1/s$):
+
+| landmark | meaning |
+|----|----|
+| `s0_convex_all` | above it, every coordinate problem at the null is concave: $\lambda_0-\lambda_1\le 2\sqrt{\min_j H_{jj}(0)}$. The fit is a reweighted lasso there. |
+| `s0_convex_n` | the same cutoff from the linear-model rule with $n$, for comparison |
+| `s0_stuck` | below it, $\max_j \lvert U_j(0)\rvert \le \lambda^*_\theta(0)$: the null is an exact fixed point of the EM (the M-step is a convex weighted lasso). A null-initialized fit cannot move. This is the analog of $\lambda_{\max}$. |
+| `s0_mode` | below it, the null is also the coordinate-wise global mode ($\lvert U_j\rvert \le \Delta_j$, Ročková's threshold (2.12) with $H_{jj}$ for $n$; quadratic expansion in $\beta_j$) |
+
+Between `s0_mode` and `s0_stuck`, collapse from a null start is an
+artifact of starting at zero, not something the posterior asks for.
+
+The scale is the unnormalized log pseudo-likelihood: fastCrrp minimizes
+$-\tfrac1n\log PL + \lambda\sum_j \mathrm{pf}_j\lvert\beta_j\rvert$, and
+`update_betas()` passes $\lambda = 1/n$ with
+$\mathrm{pf}_j = \lambda^*_j$. Risk sets, IPCW and Breslow ties in
+`bhcrr_fg_curvature()` replicate fastcmprsk exactly. This was checked
+against a port of its C log-likelihood and against numerical
+derivatives, with agreement to about $10^{-8}$.
+
+## Datasets
+
+The same datasets `analyses/theta_strategy/run.R` fits: `ts_dataset()`
+seeds with `.derive_seed(scenario, p, run_id)` and calls `sim_data()`.
+
+```{r}
+#| label: curvature
+#| cache: true
+t0 <- proc.time()[["elapsed"]]
+diag_runs <- lapply(runs, function(r) {
+  dat <- ts_dataset(scenario, p, r)
+  list(run = r, curv = bhcrr_fg_curvature(dat$x, dat$y), truth = dat$truth,
+       event_mix = dat$event_mix)
+})
+elapsed <- proc.time()[["elapsed"]] - t0
+```
+
+`r length(runs)` datasets built and diagnosed in `r round(elapsed)` s.
+
+The theta values below are the ones the theta_strategy fits actually
+see.
+
+```{r}
+#| label: theta-set
+n_true <- length(diag_runs[[1]]$truth)
+theta_count_floor <- params$theta_a / (params$theta_a + params$theta_b + p)
+theta_set <- c(theta0      = params$theta0,
+               true        = n_true / p,
+               clamp       = 0.001,
+               count_floor = theta_count_floor)
+data.frame(theta = names(theta_set), value = signif(theta_set, 3),
+           role = c("initial_sparsity: the first E-step from beta = 0",
+                    sprintf("true sparsity, %d / %d", n_true, p),
+                    "floor of theta_update = 'expected_clamp'",
+                    "theta_update = 'count' at the null model, a / (a + b + p)"))
+```
+
+### Curvature scales with events, not n
+
+```{r}
+#| label: per-dataset
+per_run <- do.call(rbind, lapply(diag_runs, function(d) {
+  cv <- d$curv; act <- seq_along(cv$U) %in% d$truth
+  data.frame(run = d$run, n = cv$n, events = cv$n_events,
+             competing = cv$n_competing, censored = cv$n_censored,
+             H_min = min(cv$H), H_med = median(cv$H), H_max = max(cv$H),
+             H_med_over_events = median(cv$H) / cv$n_events,
+             maxU_null = max(abs(cv$U[!act])),
+             minU_active = min(abs(cv$U[act])),
+             maxU_active = max(abs(cv$U[act])))
+}))
+knitr::kable(per_run, digits = 2)
+```
+
+```{r}
+#| label: fig-H
+#| fig-cap: "H_jj(0) pooled over all predictors and datasets. Dashed line is n (what the linear-model rule uses); dotted line is the mean number of cause-1 events."
+H_all <- unlist(lapply(diag_runs, function(d) d$curv$H))
+hist(H_all, breaks = 80, col = "grey85", border = "white",
+     xlim = range(c(H_all, per_run$n[1])),
+     main = "", xlab = expression(H[jj](0)))
+abline(v = per_run$n[1], lty = 2, lwd = 2)
+abline(v = mean(per_run$events), lty = 3, lwd = 2)
+legend("topright", bty = "n", lty = c(2, 3), lwd = 2,
+       legend = c(sprintf("n = %d", per_run$n[1]),
+                  sprintf("mean cause-1 events = %.0f", mean(per_run$events))))
+```
+
+The median $H_{jj}(0)$ is about
+`r fmt(median(per_run$H_med_over_events), 2)` times the number of
+cause-1 events. Using $n$ in its place overstates the curvature by
+roughly a factor of `r fmt(per_run$n[1] / median(per_run$H_med), 2)`,
+which puts the concave end of the grid at too small an s0.
+
+### Curvature depends on beta, including beta_j itself
+
+Dataset 1, three evaluation points: $H_{jj}(0)$; $H_{jj}$ at the true
+$\beta$; and $H_{jj}$ after moving $\beta_j$ alone by $\pm\delta$ from
+zero, where $\delta$ is the zero gap at a mid-grid s0. The last one is
+the exact curvature where the SSL penalty is most nonconcave.
+
+```{r}
+#| label: beta-dependence
+dat1  <- ts_dataset(scenario, p, 1)
+cv1   <- diag_runs[[1]]$curv
+act1  <- seq_len(p) %in% dat1$truth
+H_true <- bhcrr_fg_curvature(dat1$x, dat1$y, beta = dat1$beta1)$H
+
+s0_mid <- 0.02
+delta  <- .ssl_zero_gap(median(cv1$H), 1 / s0_mid, lam1, params$theta0)
+H_plus  <- bhcrr_fg_curvature_shift(dat1$x, dat1$y, t =  delta)
+H_minus <- bhcrr_fg_curvature_shift(dat1$x, dat1$y, t = -delta)
+ratio_shift <- pmin(H_plus, H_minus) / cv1$H
+```
+
+```{r}
+#| label: fig-beta
+#| fig-height: 4.5
+op <- par(mfrow = c(1, 2), mar = c(4.5, 4.5, 2, 1))
+plot(cv1$H, H_true, pch = 16, cex = 0.4,
+     col = ifelse(act1, "firebrick", adjustcolor("grey30", 0.3)),
+     xlab = expression(H[jj](0)), ylab = expression(H[jj](beta[true])),
+     main = "At the true beta")
+abline(0, 1, lty = 2)
+legend("topleft", bty = "n", pch = 16, col = c("firebrick", "grey30"),
+       legend = c("active", "null"))
+hist(ratio_shift, breaks = 60, col = "grey85", border = "white",
+     main = sprintf("Moving beta_j alone by the zero gap (%.3f)", delta),
+     xlab = expression(min(H[jj](0 %+-% delta)) / H[jj](0)))
+par(op)
+```
+
+Across predictors, $H_{jj}(\beta_{\rm true})/H_{jj}(0)$ has median
+`r fmt(median(H_true / cv1$H))` (range `r fmt(min(H_true / cv1$H))` to
+`r fmt(max(H_true / cv1$H))`). Moving a single coefficient to the zero
+gap leaves a median of `r fmt(median(ratio_shift))` of the curvature
+(minimum `r fmt(min(ratio_shift))`). So the null-model curvature is a
+good local stand-in near zero, but it is not a constant.
+
+## Bounds on the informative s0 range
+
+```{r}
+#| label: bounds
+#| cache: true
+bounds <- do.call(rbind, lapply(diag_runs, function(d)
+  cbind(run = d$run, theta_name = names(theta_set),
+        bhcrr_s0_bounds(d$curv, s1, theta_set))))
+```
+
+```{r}
+#| label: bounds-summary
+summ <- function(v) sprintf("%s  [%s, %s]", fmt(median(v, na.rm = TRUE)),
+                            fmt(min(v, na.rm = TRUE)), fmt(max(v, na.rm = TRUE)))
+bs <- do.call(rbind, lapply(names(theta_set), function(nm) {
+  b <- bounds[bounds$theta_name == nm, ]
+  data.frame(theta = nm,
+             s0_mode  = if (all(is.na(b$s0_mode))) "never (< 1e-8)" else
+               sprintf("%.1e  [%.1e, %.1e]", median(b$s0_mode, na.rm = TRUE),
+                       min(b$s0_mode, na.rm = TRUE), max(b$s0_mode, na.rm = TRUE)),
+             s0_stuck = summ(b$s0_stuck),
+             s0_convex_all = summ(b$s0_convex_all),
+             s0_convex_med = summ(b$s0_convex_med),
+             s0_convex_n   = summ(b$s0_convex_n))
+}))
+mode_ratio <- tapply(bounds$s0_mode / bounds$s0_stuck, bounds$theta_name,
+                     median, na.rm = TRUE)
+knitr::kable(bs, caption = sprintf(
+  "Median [min, max] over %d datasets. s1 = %s.", length(runs), s1))
+```
+
+How to read it:
+
+-   **`s0_stuck` barely moves with theta.** At these
+    $\lambda_0/\lambda_1$ ratios $p^*_\theta(0)$ is tiny for every
+    theta, so $\lambda^*_\theta(0)\approx\lambda_0$, and the stuck point
+    is just $1/\max_j\lvert U_j(0)\rvert$. Theta matters for collapse
+    through *later* E-steps, after some coefficients have moved, not
+    through this first-step bound.
+-   **`s0_mode` sits well below `s0_stuck`.** The median ratio
+    `s0_mode / s0_stuck` is `r fmt(mode_ratio[["theta0"]], 2)` at
+    theta0, `r fmt(mode_ratio[["true"]], 2)` at the true sparsity and
+    `r fmt(mode_ratio[["count_floor"]], 2)` at the count floor.
+    $\Delta_j$ grows only like $\sqrt{2H_{jj}\log(1/p^*_\theta(0))}$ and
+    the active scores are large, so across the grids in run.R the null
+    is not the coordinate-wise global mode. Collapse there comes from
+    the EM being unable to leave zero, not from the posterior preferring
+    the null.
+-   **The concave end is set by events, not n.** `s0_convex_all` sits
+    well above `s0_convex_n`. Grid points between them were being
+    treated as nonconcave when every coordinate problem at the null is
+    in fact concave.
+
+```{r}
+#| label: band
+band_lo <- median(bounds$s0_stuck[bounds$theta_name == "theta0"])
+band_hi <- median(bounds$s0_convex_all[bounds$theta_name == "theta0"])
+band_hi_med <- median(bounds$s0_convex_med[bounds$theta_name == "theta0"])
+```
+
+**Informative band for independence.02 at p = `r p`:** s0 from about
+`r fmt(band_lo)` (below this a null start cannot move) to about
+`r fmt(band_hi)` (above this every coordinate problem at the null is
+concave; the median predictor is concave from `r fmt(band_hi_med)`).
+
+## Along the s0 axis
+
+```{r}
+#| label: sweep
+#| cache: true
+s0_axis <- exp(seq(log(0.005), log(0.15), length.out = 50))
+first_step <- function(d, th) {
+  cv  <- d$curv; act <- seq_along(cv$U) %in% d$truth
+  sw  <- bhcrr_s0_sweep(cv, s0_axis, s1, th)
+  ls  <- .ssl_lambda_star0(1 / s0_axis, lam1, th)
+  sw$enter_active <- vapply(ls, function(l) sum(abs(cv$U[act])  > l), numeric(1))
+  sw$enter_null   <- vapply(ls, function(l) sum(abs(cv$U[!act]) > l), numeric(1))
+  cbind(run = d$run, sw)
+}
+sweep0 <- do.call(rbind, lapply(diag_runs, first_step, th = params$theta0))
+med_by_s0 <- function(col) tapply(sweep0[[col]], sweep0$s0, median)
+```
+
+```{r}
+#| label: fig-sweep
+#| fig-cap: "First EM step from beta = 0 (theta = initial_sparsity). Left: predictors that violate KKT at the null, i.e. that the first M-step pushes off zero (medians over datasets). Right: share of coordinate problems at the null that are concave. Shaded: the informative band. Ticks at the bottom: the test (grey) and full (black) s0 grids in run.R."
+op <- par(mfrow = c(1, 2), mar = c(4.5, 4.5, 1, 1))
+xs <- as.numeric(names(med_by_s0("enter_active")))
+shade <- function() {
+  rect(band_lo, 1e-9, band_hi, 1e9, col = adjustcolor("steelblue", 0.12), border = NA)
+  rug(grid_test, col = "grey50", lwd = 2); rug(grid_full, col = "black", lwd = 2, ticksize = 0.05)
+}
+plot(xs, pmax(med_by_s0("enter_null"), 0.5), log = "xy", type = "n", yaxt = "n",
+     ylim = c(0.5, p), xlab = "s0", ylab = "predictors entering (0 drawn at the floor)")
+axis(2, at = c(1, 3, 10, 30, 100, 300, 1000, 3000), las = 1)
+shade()
+lines(xs, pmax(med_by_s0("enter_active"), 0.5), lwd = 2, col = "firebrick")
+lines(xs, pmax(med_by_s0("enter_null"),   0.5), lwd = 2, col = "grey30")
+abline(h = n_true, lty = 3, col = "firebrick")
+legend("topleft", bty = "n", lwd = 2, col = c("firebrick", "grey30"),
+       legend = c(sprintf("active (of %d)", n_true), sprintf("null (of %d)", p - n_true)))
+plot(xs, med_by_s0("frac_convex"), log = "x", type = "n", ylim = c(0, 1),
+     xlab = "s0", ylab = "share of concave coordinate problems")
+shade()
+lines(xs, med_by_s0("frac_convex"), lwd = 2)
+par(op)
+```
+
+## Where the current grids sit
+
+The run.R grids, classified on dataset-median landmarks, with the
+first-step entry counts at theta = initial_sparsity (median \[min, max\]
+over datasets):
+
+```{r}
+#| label: grid-table
+grid_pts <- sort(unique(c(grid_test, grid_full)))
+gtab <- do.call(rbind, lapply(grid_pts, function(s0) {
+  ls <- .ssl_lambda_star0(1 / s0, lam1, params$theta0)
+  ea <- vapply(diag_runs, function(d) sum(abs(d$curv$U[d$truth]) > ls), numeric(1))
+  en <- vapply(diag_runs, function(d) sum(abs(d$curv$U[-d$truth]) > ls), numeric(1))
+  fc <- vapply(diag_runs, function(d) mean((1 / s0 - lam1) <= 2 * sqrt(d$curv$H)), numeric(1))
+  data.frame(
+    s0 = s0, lambda0 = 1 / s0,
+    in_test = s0 %in% grid_test, in_full = s0 %in% grid_full,
+    region = if (s0 < band_lo) "stuck at null" else
+             if (s0 >= band_hi) "all concave (reweighted lasso)" else "informative",
+    active_entering = sprintf("%g [%g, %g]", median(ea), min(ea), max(ea)),
+    null_entering   = sprintf("%g [%g, %g]", median(en), min(en), max(en)),
+    frac_concave    = round(median(fc), 2))
+}))
+knitr::kable(gtab, digits = 3)
+```
+
+```{r}
+#| label: suggest
+suggest <- signif(exp(seq(log(band_lo * 1.05), log(band_hi), length.out = 8)), 2)
+```
+
+A log-spaced grid that spans the band, starting just above the stuck
+point: `r paste(suggest, collapse = ", ")`. Log spacing matches how the
+landmarks move. The threshold grows like $\sqrt{\log\lambda_0}$ and the
+zero gap like $\log(\lambda_0)/\lambda_0$, so equal steps in $\log s_0$
+are roughly equal steps in behaviour.
+
+## Caveats
+
+-   Everything here is evaluated at the null model. That is the right
+    point for the first EM step and for whether a null start can move at
+    all. It says nothing directly about later iterations, where $H_{jj}$
+    is re-evaluated at the current $\beta$
+    (`bhcrr_fg_curvature(x, y, beta)` does that) and theta has been
+    updated by the rule.
+-   "Concave coordinate problem" is a coordinate-wise statement, as is
+    Ročková's $2\sqrt n$ rule when $p > n$. With $p > n$ the joint
+    objective is never concave once $\lambda_0 > \lambda_1$, in the
+    linear model or here.
+-   `s0_mode` and `n_enter_mode` use a quadratic expansion of the
+    log-likelihood in $\beta_j$ with curvature $H_{jj}(0)$. The shift
+    results above show how much curvature is actually left at the zero
+    gap.
+-   The stuck point depends on $\max_j\lvert U_j(0)\rvert$, the single
+    largest null score. It therefore varies with the data more than the
+    concave end does, and it moves with n and the event mix.

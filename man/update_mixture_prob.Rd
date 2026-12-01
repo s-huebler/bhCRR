@@ -9,7 +9,8 @@ update_mixture_prob(
   betas = NULL,
   a = 1,
   b = 1,
-  theta_update = c("count", "expected", "expected_clamp")
+  theta_update = c("count", "expected", "expected_clamp"),
+  theta_floor = 0.001
 )
 }
 \arguments{
@@ -30,6 +31,10 @@ Default \code{1}.}
 
 \item{theta_update}{Character string, one of \code{"count"} (default),
 \code{"expected"}, or \code{"expected_clamp"}. Selects the update rule.}
+
+\item{theta_floor}{Numeric in \code{(0, 1)}. Lower bound applied to
+\eqn{\theta} by \code{"expected_clamp"}; ignored by the other rules.
+Default \code{0.001}.}
 }
 \value{
 Numeric scalar in \eqn{(0, 1)}. Updated global mixture
@@ -54,10 +59,11 @@ posterior mode given the current posterior inclusion probabilities
 \eqn{p_j}.
 }
 \item{\code{"expected_clamp"}}{
-The \code{"expected"} update floored at \code{0.001}. Analogous to
-\code{BhGLM::update.ptheta.group()}, which clamps \eqn{\theta} to
-\eqn{[0.01, 0.99]}; here the floor is \code{0.001} and there is no
-upper clamp.
+The \code{"expected"} update floored at \code{theta_floor} (default
+\code{0.001}). Analogous to \code{BhGLM::update.ptheta.group()},
+which clamps \eqn{\theta} to \eqn{[0.01, 0.99]}; set
+\code{theta_floor = 0.01} to match its lower bound. There is no upper
+clamp.
 }
 }
 }

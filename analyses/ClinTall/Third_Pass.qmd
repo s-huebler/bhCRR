@@ -1,0 +1,84 @@
+---
+title: "Second Pass: ClinTALL gene expression, null init, theta floored at 0.01"
+format: html
+editor: visual
+---
+
+Fit bhCRR to the ClinTALL gene expression matrix only (no clinical covariates), starting the EM from the null model (beta = 0) and updating theta with the `expected_clamp` rule floored at 0.01 (the BhGLM lower bound). Event of interest is relapse; the other four causes are competing.
+
+# Load
+
+```{r}
+library(tidyverse)
+library(fastcmprsk, lib.loc = "/Library/Frameworks/R.framework/Versions/4.5-arm64/Resources/library")
+library(survival)
+Rcpp::compileAttributes("~/Documents/bhCRR")
+devtools::load_all("~/Documents/bhCRR", recompile = TRUE)
+
+stopifnot("theta_floor" %in% names(formals(fit_ssl_psdh)))
+```
+
+# Settings
+
+```{r}
+repo      <- "/Users/sophiehuebler/Documents/bhCRR"
+out_dir   <- file.path(repo, "analyses/ClinTall")
+path_dir  <- file.path(out_dir, "second_pass_path")       # one fit + summary .rds per s0
+refit     <- FALSE           # TRUE refits every s0 even if its cached .rds matches
+
+event_col <- "status_relapse"
+
+theta_update      <- "expected_clamp"
+theta_floor       <- 0.01
+theta0            <- 0.5    # initial_sparsity; enters only the first E-step
+theta_a           <- 1
+theta_b           <- 24619
+maxit             <- 200
+epsilon           <- 1e-04
+inner_maxit_start <- 1000
+
+tau <- 5 * 365.25           # C-index horizon in days (5 year EFS)
+```
+
+# Data
+
+`dat_design_gexp.rds` keeps the sample IDs in the rownames and `dat_cr.rds` keeps them in `sample_id`, so the two are matched by ID rather than row order.
+
+```{r}
+gexp   <- readRDS(file.path(repo, "inst/ClinTall/dat_design_gexp.rds"))
+dat_cr <- readRDS(file.path(repo, "inst/ClinTall/dat_cr.rds"))
+
+dat_cr <- dat_cr[match(rownames(gexp), dat_cr$sample_id), ]
+stopifnot(!anyNA(dat_cr$sample_id),
+          identical(dat_cr$sample_id, rownames(gexp)))
+
+y <- cbind(tte = dat_cr$tte, status = dat_cr[[event_col]])
+table(y[, "status"])
+```
+
+`fit_ssl_psdh()` does not standardize x, and the genes are on the log expression scale (SDs from about 0.04 to 4.8), so genes are centered and scaled here. Zero variance genes are dropped first.
+
+```{r}
+x <- as.matrix(gexp)
+storage.mode(x) <- "double"
+sds <- apply(x, 2, sd)
+x   <- x[, sds > 0, drop = FALSE]
+x   <- scale(x)
+attr(x, "scaled:center") <- NULL
+attr(x, "scaled:scale")  <- NULL
+rm(gexp); invisible(gc())
+
+dim(x)
+```
+
+## Dimension Reduction
+
+```{r}
+library(GSVA); library(msigdbr)
+hm <- msigdbr(species = "Homo sapiens", collection = "H")   # older msigdbr: category = "H"
+gs <- split(hm$gene_symbol, hm$gs_name)
+
+expr <- t(as.matrix(gexp))     # genes x samples, unscaled log2
+par  <- gsvaParam(expr, gs, kcdf = "Gaussian", minSize = 10)
+x_pw <- scale(t(gsva(par)))                                  # 1309 x 50, then into fit_ssl_psdh
+```

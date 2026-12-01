@@ -1,0 +1,446 @@
+---
+title: "Second Pass: ClinTALL gene expression, null init, theta floored at 0.01"
+format: html
+editor: visual
+---
+
+Fit bhCRR to the ClinTALL gene expression matrix only (no clinical covariates), starting the EM from the null model (beta = 0) and updating theta with the `expected_clamp` rule floored at 0.01 (the BhGLM lower bound). Event of interest is relapse; the other four causes are competing.
+
+# Load
+
+```{r}
+library(tidyverse)
+library(fastcmprsk, lib.loc = "/Library/Frameworks/R.framework/Versions/4.5-arm64/Resources/library")
+library(survival)
+Rcpp::compileAttributes("~/Documents/bhCRR")
+devtools::load_all("~/Documents/bhCRR", recompile = TRUE)
+
+stopifnot("theta_floor" %in% names(formals(fit_ssl_psdh)))
+```
+
+# Settings
+
+```{r}
+repo      <- "/Users/sophiehuebler/Documents/bhCRR"
+out_dir   <- file.path(repo, "analyses/ClinTall")
+path_dir  <- file.path(out_dir, "second_pass_path")       # one fit + summary .rds per s0
+refit     <- FALSE           # TRUE refits every s0 even if its cached .rds matches
+
+event_col <- "status_relapse"
+
+theta_update      <- "expected_clamp"
+theta_floor       <- 0.01
+theta0            <- 0.5    # initial_sparsity; enters only the first E-step
+theta_a           <- 1
+theta_b           <- 24619
+maxit             <- 200
+epsilon           <- 1e-04
+inner_maxit_start <- 1000
+
+tau <- 5 * 365.25           # C-index horizon in days (5 year EFS)
+```
+
+# Data
+
+`dat_design_gexp.rds` keeps the sample IDs in the rownames and `dat_cr.rds` keeps them in `sample_id`, so the two are matched by ID rather than row order.
+
+```{r}
+gexp   <- readRDS(file.path(repo, "inst/ClinTall/dat_design_gexp.rds"))
+dat_cr <- readRDS(file.path(repo, "inst/ClinTall/dat_cr.rds"))
+
+dat_cr <- dat_cr[match(rownames(gexp), dat_cr$sample_id), ]
+stopifnot(!anyNA(dat_cr$sample_id),
+          identical(dat_cr$sample_id, rownames(gexp)))
+
+y <- cbind(tte = dat_cr$tte, status = dat_cr[[event_col]])
+table(y[, "status"])
+```
+
+`fit_ssl_psdh()` does not standardize x, and the genes are on the log expression scale (SDs from about 0.04 to 4.8), so genes are centered and scaled here. Zero variance genes are dropped first.
+
+```{r}
+x <- as.matrix(gexp)
+storage.mode(x) <- "double"
+sds <- apply(x, 2, sd)
+x   <- x[, sds > 0, drop = FALSE]
+x   <- scale(x)
+attr(x, "scaled:center") <- NULL
+attr(x, "scaled:scale")  <- NULL
+rm(gexp); invisible(gc())
+
+dim(x)
+```
+
+# Tuning
+
+::: callout-note
+## Provisional tuning
+
+This is a quick first pass. Each s0 is fit once to the full data from a null start, and the s0 with the best C-index on that same data is chosen. That C-index is apparent, not out of sample, so it rewards weaker spike penalties (larger s0, more genes) and will tend to pick the top of the grid. Later we will replace this with cross validation through `bhcrr_cv()`: null start with `warm_start = FALSE`, `eval_time = tau`, folds stratified on cause 1 and built with `set.seed()` before `bhcrr_make_folds()` (the control seed does not fix the folds), and the grid built from the training fold landmarks rather than the full data ones.
+:::
+
+The slab scale is held at s1 = 0.5 and only s0 is tuned. The s0 range comes from the curvature landmarks in `R/cv_grid_diagnostics2.r` rather than `bhcrr_check_grid()`, whose zero gap rules use the linear model curvature n. In the Fine Gray pseudo likelihood the curvature scales with the number of cause 1 events (about 120 here), so the n based rules put the concave end of the grid below the point where a null start can even move.
+
+```{r}
+s1            <- 1   # slab scale, fixed (as in analyses/theta_strategy)
+n_s0          <- 8     # log spaced s0 points between the landmarks
+s0_manual     <- NULL  # numeric vector to override the landmark grid
+path_parallel <- !interactive()  # forking hangs in Positron; render with quarto from a terminal
+path_workers  <- 4     # each worker fits the full data (x alone is about 260 MB)
+
+fit_args <- list(initial_sparsity  = theta0,
+                 theta_a           = theta_a,
+                 theta_b           = theta_b,
+                 theta_update      = theta_update,
+                 theta_floor       = theta_floor,
+                 maxit             = maxit,
+                 epsilon           = epsilon,
+                 inner_maxit_start = inner_maxit_start)
+```
+
+## Curvature landmarks
+
+`s0_stuck`: below it the null model is an exact fixed point of the EM, so a null start returns beta = 0. `s0_convex_med` and `s0_convex_all`: above them the coordinate problems for the median gene, and then every gene, are concave and the fit behaves like a reweighted lasso.
+
+```{r}
+landmark_thetas <- c(theta0, theta_floor)
+
+curv_full   <- bhcrr_fg_curvature(x, y)
+bounds_full <- bhcrr_s0_bounds(curv_full, s1, landmark_thetas)
+
+bounds_full %>%
+  select(theta, s0_stuck, s0_convex_med, s0_convex_all, s0_convex_n, s0_mode)
+```
+
+```{r}
+#| fig-cap: "s0_stuck against theta, one curve per slab scale. Dashed lines mark theta_floor and theta0; the dotted line is 1 / max|U|, the theta -> 0 limit."
+s1_seq    <- c(0.1, 0.25, 0.5, 1, 2)   # slab scales to compare
+theta_seq <- sort(unique(c(plogis(seq(-8, 8, length.out = 400)),
+                           theta0, theta_floor)))
+
+# s0_stuck solves max_j |U_j| = lambda*_theta(0) for lambda0. Because
+#   lambda*_theta(0) = [theta l1^2 + (1 - theta) l0^2] / [theta l1 + (1 - theta) l0],
+# that is a quadratic in l0 with root
+#   l0 = [U + sqrt(U^2 + 4 k l1 (U - l1))] / 2,   k = theta / (1 - theta).
+# This is the value bhcrr_s0_bounds() finds with uniroot, but it skips the
+# s0_mode solve, which makes a fine theta grid cheap.
+U_max <- max(abs(curv_full$U[curv_full$beta == 0]))
+
+s0_stuck_closed <- function(U_max, s1, theta) {
+  l1   <- 1 / s1
+  k    <- theta / (1 - theta)
+  disc <- pmax(U_max^2 + 4 * k * l1 * (U_max - l1), 0)
+  ifelse(U_max > l1, 2 / (U_max + sqrt(disc)), NA_real_)  # 1 / l0
+}
+
+# matches the landmark table above
+# stopifnot(isTRUE(all.equal(s0_stuck_closed(U_max, s1, bounds_full$theta),
+#                            bounds_full$s0_stuck, tolerance = 1e-6)))
+
+stuck_df <- expand_grid(s1 = s1_seq, theta = theta_seq) %>%
+  mutate(s0_stuck = s0_stuck_closed(U_max, s1, theta))
+
+if (anyNA(stuck_df$s0_stuck))
+  message("No s0_stuck (null never leaves zero) for s1 <= 1 / max|U| = ",
+          signif(1 / U_max, 3))
+
+ggplot(filter(stuck_df, !is.na(s0_stuck)),
+       aes(theta, s0_stuck, colour = factor(s1))) +
+  geom_line() +
+  geom_vline(xintercept = c(theta_floor, theta0),
+             linetype = "dashed", colour = "grey50") +
+  geom_hline(yintercept = 1 / U_max, linetype = "dotted") +
+  # scale_x_continuous(transform = "logit",
+  #                    breaks = c(0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999)) +
+  scale_y_log10() +
+  labs(x = "theta (logit scale)", y = "s0_stuck (log scale)", colour = "s1") +
+  theme_bw()
+```
+
+## Grid
+
+The low end sits just under `s0_stuck`, so the first point is a null anchor. The high end sits just past `s0_convex_all`.
+
+```{r}
+s0_lo  <- 0.95 * min(bounds_full$s0_stuck, na.rm = TRUE)
+s0_hi  <- 1.10 * max(bounds_full$s0_convex_all, na.rm = TRUE)
+s0_seq <- s0_manual %||%
+  signif(exp(seq(log(s0_lo), log(s0_hi), length.out = n_s0)), 3)
+stopifnot(all(s0_seq < s1))
+s0_seq
+
+# n_enter_kkt: genes the first M-step pushes off zero from the null start
+bhcrr_s0_sweep(curv_full, s0_seq, s1, theta = landmark_thetas) %>%
+  select(s0, theta, n_enter_kkt, n_enter_mode, frac_convex, zero_gap_med)
+```
+
+## Full data fits
+
+One null start fit per grid point. Each point writes its fit and a small summary to `path_dir` as soon as it finishes, so an interrupted run resumes where it stopped, and a cached point is reused only if s0, s1 and `fit_args` all match. The summary records the apparent C-index and the collapse check against the plain lasso with weight 1/s0, which is what the SSL reduces to when every PIP is 0.
+
+```{r}
+c_index <- function(beta) {
+  lp <- drop(x %*% beta)
+  tryCatch(as.numeric(wolbers_c(y_true = y, risk_score = lp,
+                                evaluation_time = tau)),
+           error = function(e) NA_real_)
+}
+
+.ref_lasso <- function(s0) {
+  update_betas(rep(1 / s0, ncol(x)),
+               y[, 1], y[, 2], x,
+               cencode_num = 0, failcode_num = 1,
+               lambda = 1 / nrow(x),
+               getBreslowJumps = FALSE,
+               max.iter = 20000)
+}
+
+.point_file <- function(s0, what) {
+  file.path(path_dir, sprintf("s0_%s_%s.rds", format(s0, digits = 3), what))
+}
+
+.fit_point <- function(s0) {
+  settings <- c(list(s0 = s0, s1 = s1), fit_args)
+  fit_path <- .point_file(s0, "fit")
+  sum_path <- .point_file(s0, "summary")
+
+  if (!refit && file.exists(sum_path) && file.exists(fit_path)) {
+    cached <- readRDS(sum_path)
+    if (isTRUE(all.equal(cached$settings, settings))) return(cached$summary)
+  }
+
+  t0 <- proc.time()[["elapsed"]]
+  f  <- tryCatch(do.call(fit_ssl_psdh,
+                         c(list(x = x, y = y, ss = c(s0, s1),
+                                init_method = "zero"), fit_args)),
+                 error = function(e) e)
+  secs <- proc.time()[["elapsed"]] - t0
+  if (inherits(f, "error"))   # not cached, so the next render retries it
+    return(tibble(s0 = s0, error = conditionMessage(f)))
+
+  est <- f$coefficients$Estimate
+  ref <- .ref_lasso(s0)
+  ssl_set <- which(est != 0)
+  ref_set <- which(ref$coef != 0)
+  u <- union(ssl_set, ref_set)
+
+  summary <- tibble(
+    s0          = s0,
+    conv        = f$conv,
+    iterations  = f$iterations,
+    theta_final = f$theta,
+    at_floor    = isTRUE(all.equal(f$theta, theta_floor)),
+    n_nonzero   = length(ssl_set),
+    n_ref_lasso = length(ref_set),
+    jaccard_ref = if (length(u)) length(intersect(ssl_set, ref_set)) / length(u) else 1,
+    c_index     = c_index(est),
+    c_index_ref = c_index(ref$coef),
+    minutes     = secs / 60,
+    error       = NA_character_)
+
+  f$x <- NULL                 # x is rebuilt above; keeps the .rds small
+  f$seconds <- secs
+  saveRDS(f, fit_path)
+  saveRDS(list(settings = settings, summary = summary), sum_path)
+  summary
+}
+
+dir.create(path_dir, showWarnings = FALSE)
+res <- if (path_parallel) {
+  parallel::mclapply(s0_seq, .fit_point,
+                     mc.cores = path_workers, mc.preschedule = FALSE)
+} else {
+  lapply(s0_seq, .fit_point)
+}
+
+path_summary <- map_dfr(seq_along(s0_seq), function(i) {
+  if (inherits(res[[i]], "try-error"))
+    tibble(s0 = s0_seq[i], error = paste("worker died:", as.character(res[[i]])))
+  else res[[i]]
+})
+
+path_summary
+```
+
+## Selection
+
+```{r}
+best <- path_summary %>%
+  filter(is.finite(c_index)) %>%
+  slice_max(c_index, n = 1, with_ties = FALSE)
+s0_best <- best$s0
+
+if (s0_best %in% range(s0_seq))
+  warning("Selected s0 = ", s0_best, " is on the edge of the grid.")
+
+best
+```
+
+```{r}
+landmarks_full <- bounds_full %>%
+  filter(theta == theta0) %>%
+  select(s0_stuck, s0_convex_med, s0_convex_all) %>%
+  pivot_longer(everything(), names_to = "landmark", values_to = "s0")
+
+path_summary %>%
+  select(s0, `apparent C-index` = c_index, `SSL support` = n_nonzero,
+         `reference lasso support` = n_ref_lasso, `final theta` = theta_final) %>%
+  pivot_longer(-s0) %>%
+  ggplot(aes(s0, value)) +
+  geom_vline(data = landmarks_full, aes(xintercept = s0, linetype = landmark),
+             colour = "grey50") +
+  geom_vline(xintercept = s0_best, colour = "firebrick") +
+  geom_line() +
+  geom_point() +
+  scale_x_log10() +
+  facet_wrap(~ name, scales = "free_y", ncol = 1) +
+  labs(x = "s0 (log scale)", y = NULL, linetype = "landmark") +
+  theme_bw()
+```
+
+# Fit
+
+The selected fit, read back from its cached file.
+
+```{r}
+fit <- readRDS(.point_file(s0_best, "fit"))
+fit$ss
+fit$seconds / 60
+```
+
+```{r}
+fit_stats <- map_dfr(s0_seq, function(s0) {
+  f_path <- .point_file(s0, "fit")
+  if (!file.exists(f_path))
+    return(tibble(s0 = s0, prop_pip_gt_.5 = NA_real_, min_abs_nonzero = NA_real_))
+  f   <- readRDS(f_path)
+  est <- f$coefficients$Estimate
+  nz  <- est[est != 0]
+  tibble(
+    s0              = s0,
+    prop_pip_gt_.5  = mean(f$pips > 0.5),
+    min_abs_nonzero = if (length(nz)) min(abs(nz)) else NA_real_,
+    max_abs_nonzero = if (length(nz)) max(abs(nz)) else NA_real_
+  )
+})
+
+s0_stats <- path_summary %>%
+  select(s0, theta_final, n_nonzero) %>%
+  left_join(fit_stats, by = "s0")
+
+s0_stats
+```
+
+```{r}
+s0_stats %>%
+  mutate(frac_convex = 1-prop_pip_gt_.5)%>%
+  select(s0, theta_final, n_nonzero, frac_convex, min_beta=min_abs_nonzero)
+```
+
+# Results
+
+```{r}
+tibble(
+  converged   = fit$conv,
+  iterations  = fit$iterations,
+  theta_final = fit$theta,
+  at_floor    = isTRUE(all.equal(fit$theta, theta_floor)),
+  n_nonzero   = sum(fit$coefficients$Estimate != 0),
+  n_pip_gt_.5 = sum(fit$pips > 0.5)
+)
+```
+
+## EM trajectory
+
+```{r}
+traj <- tibble(
+  iteration = seq_along(fit$theta_path) - 1,
+  theta     = fit$theta_path,
+  nonnull   = colSums(fit$betas_path != 0)
+)
+
+traj %>%
+  pivot_longer(c(theta, nonnull)) %>%
+  ggplot(aes(iteration, value)) +
+  geom_line() +
+  geom_point(size = 0.8) +
+  geom_hline(data = tibble(name = "theta", value = theta_floor),
+             aes(yintercept = value), linetype = 2, colour = "grey50") +
+  facet_wrap(~ name, scales = "free_y", ncol = 1) +
+  labs(x = "EM iteration", y = NULL) +
+  theme_bw()
+```
+
+## Compare to null curvature
+
+```{r}
+bhcrr_s0_sweep(curv_full, s0_seq, s1, theta = landmark_thetas) %>%
+  mutate(frac_convex = signif(frac_convex, 2),
+         zero_gap_med = signif(zero_gap_med, 3))%>%
+  select(s0, theta, n_enter_kkt,  frac_convex, zero_gap_med)%>%filter(theta == 0.01)
+```
+
+```{r}
+
+range_helper <- function(a,b){
+  lower <- format(signif(a, 2), scientific = FALSE)
+  upper <- format(signif(b, 2), scientific = FALSE)
+  
+  paste0(lower, "-", upper)
+}
+
+s0_stats %>%
+    mutate(frac_convex = signif(1-prop_pip_gt_.5, 2))%>%
+    mutate(beta_range = range_helper(min_abs_nonzero, max_abs_nonzero))%>%
+    select(s0, theta_final, n_nonzero, frac_convex, beta_range)
+```
+
+## Selected genes
+
+```{r}
+selected <- fit$coefficients %>%
+  mutate(pip = fit$pips) %>%
+  filter(Estimate != 0) %>%
+  arrange(desc(abs(Estimate)))
+
+selected
+```
+
+```{r}
+tibble(pip = fit$pips) %>%
+  ggplot(aes(pip)) +
+  geom_histogram(bins = 50) +
+  scale_y_log10() +
+  labs(x = "Posterior inclusion probability", y = "Genes (log scale)") +
+  theme_bw()
+```
+
+## Collapse check
+
+The reference is the plain lasso the SSL reduces to once every PIP is 0, a uniform penalty weight of 1/s0 (selected s0) at lambda = 1/n (the same M step `fit_ssl_psdh()` runs). If the SSL support matches it, the EM collapsed onto the spike.
+
+```{r}
+ref <- .ref_lasso(s0_best)
+
+ssl_set <- fit$coefficients$Variable[fit$coefficients$Estimate != 0]
+ref_set <- colnames(x)[ref$coef != 0]
+
+tibble(
+  ref_converged = ref$converged == 1,
+  n_ssl         = length(ssl_set),
+  n_ref         = length(ref_set),
+  n_shared      = length(intersect(ssl_set, ref_set)),
+  jaccard       = if (length(union(ssl_set, ref_set)))
+                    length(intersect(ssl_set, ref_set)) /
+                    length(union(ssl_set, ref_set)) else 1
+)
+```
+
+## Apparent C-index
+
+Training data only, so this is optimistic. `wolbers_c()` is rank based, so scoring the linear predictor gives the same value as the predicted CIF at tau.
+
+```{r}
+tibble(model   = c("bhCRR (SSL)", "Reference lasso (1/s0)"),
+       c_index = c(c_index(fit$coefficients$Estimate), c_index(ref$coef)))
+```

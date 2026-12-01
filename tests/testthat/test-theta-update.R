@@ -35,6 +35,28 @@ test_that("update_mixture_prob('expected_clamp') floors at 0.001", {
   )
 })
 
+test_that("update_mixture_prob('expected_clamp') respects a custom theta_floor", {
+  pips_tiny <- rep(1e-8, 100)
+  expect_equal(
+    update_mixture_prob(pips = pips_tiny, a = 1, b = 1,
+                        theta_update = "expected_clamp", theta_floor = 0.01),
+    0.01, tolerance = 1e-14
+  )
+  # theta_floor is ignored by the unclamped rules
+  expect_equal(
+    update_mixture_prob(pips = pips_tiny, a = 1, b = 1,
+                        theta_update = "expected", theta_floor = 0.01),
+    update_mixture_prob(pips = pips_tiny, a = 1, b = 1,
+                        theta_update = "expected"),
+    tolerance = 1e-14
+  )
+  expect_error(
+    update_mixture_prob(pips = pips_tiny, theta_update = "expected_clamp",
+                        theta_floor = 0),
+    "theta_floor"
+  )
+})
+
 test_that("update_mixture_prob('expected_clamp') equals 'expected' above the floor", {
   pips <- c(0.9, 0.05, 0.6, 0.02, 0.3)
   unclamped <- update_mixture_prob(pips = pips, a = 1, b = 1,

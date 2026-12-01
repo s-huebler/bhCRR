@@ -1,0 +1,66 @@
+---
+title: "Null inits"
+format: html
+editor: visual
+---
+
+# Set up
+
+```{r}
+#| label: setup
+#| include: false
+
+knitr::opts_knit$set(root.dir = "/Users/sophiehuebler/Documents/bhCRR")
+```
+
+```{r}
+library(tidyverse)
+source("sim/local/null_init_probe.R")
+```
+
+```{r}
+s0 <- c(0.01, 0.02, 0.04, 0.08); s1 <- c(0.3, 0.6, 1, 2)
+
+g  <- probe_null_grid("sim/scenarios/troubleshoot.01.R", p = 25, run_id = 1,
+                      s0_seq = s0, s1_seq = s1)
+sw <- probe_null_sweep("sim/scenarios/troubleshoot.01.R", ps = c(25, 50),
+                       run_ids = 1:10, s0_seq = s0, s1_seq = s1)
+aggregate(non_null ~ s0 + s1, data = sw, FUN = mean)
+
+r  <- probe_null_run("sim/scenarios/troubleshoot.01.R", p = 25, run_id = 1,
+                     s0_seq = s0, s1_seq = s1)
+r$null_probe$cv_first_non_null
+```
+
+```{r}
+s0 <- c(0.01, 0.02, 0.04, 0.08); s1 <- c(0.3, 0.6, 1, 2)
+
+g  <- probe_null_grid("sim/scenarios/troubleshoot.01.R", p = 1000, run_id = 1,
+                      s0_seq = s0, s1_seq = s1)
+sw <- probe_null_sweep("sim/scenarios/troubleshoot.01.R", ps = c(1000),
+                       run_ids = 1:10, s0_seq = s0, s1_seq = s1)
+aggregate(non_null ~ s0 + s1, data = sw, FUN = mean)
+
+r  <- probe_null_run("sim/scenarios/troubleshoot.01.R", p = 1000, run_id = 1,
+                     s0_seq = s0, s1_seq = s1)
+r$null_probe$cv_first_non_null
+```
+
+```{r}
+s0 <- c(0.01, 0.02, 0.04, 0.08); s1 <- c(0.5, 1)
+
+g  <- probe_null_grid("sim/scenarios/equalblocks.01.R", p = 1000, run_id = 1,
+                      s0_seq = s0, s1_seq = s1,  keep_fits = TRUE)
+chk <- pip_check(attr(g, "fits")[["s0=0.02,s1=1"]], truth = attr(g, "truth"))
+pip_plot(chk)
+
+sw <- probe_null_sweep("sim/scenarios/equalblocks.01.R", ps = c(1000),
+                       run_ids = 1:10, s0_seq = s0, s1_seq = s1)
+aggregate(cbind(n_slab, n_spike) ~ s0 + s1, data = sw, FUN = mean)
+
+```
+
+```{r}
+chks <- lapply(attr(g, "fits"), pip_check, truth = attr(g, "truth"), quiet = TRUE)
+all_pips <- do.call(rbind, Map(cbind, pair = names(chks), chks))
+```

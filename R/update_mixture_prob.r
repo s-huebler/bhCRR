@@ -17,10 +17,11 @@
 #'     \eqn{p_j}.
 #'   }
 #'   \item{\code{"expected_clamp"}}{
-#'     The \code{"expected"} update floored at \code{0.001}. Analogous to
-#'     \code{BhGLM::update.ptheta.group()}, which clamps \eqn{\theta} to
-#'     \eqn{[0.01, 0.99]}; here the floor is \code{0.001} and there is no
-#'     upper clamp.
+#'     The \code{"expected"} update floored at \code{theta_floor} (default
+#'     \code{0.001}). Analogous to \code{BhGLM::update.ptheta.group()},
+#'     which clamps \eqn{\theta} to \eqn{[0.01, 0.99]}; set
+#'     \code{theta_floor = 0.01} to match its lower bound. There is no upper
+#'     clamp.
 #'   }
 #' }
 #'
@@ -37,6 +38,9 @@
 #'   Default \code{1}.
 #' @param theta_update Character string, one of \code{"count"} (default),
 #'   \code{"expected"}, or \code{"expected_clamp"}. Selects the update rule.
+#' @param theta_floor Numeric in \code{(0, 1)}. Lower bound applied to
+#'   \eqn{\theta} by \code{"expected_clamp"}; ignored by the other rules.
+#'   Default \code{0.001}.
 #'
 #' @returns Numeric scalar in \eqn{(0, 1)}. Updated global mixture
 #'   probability \eqn{\theta}.
@@ -57,8 +61,12 @@
 #' update_mixture_prob(pips = probs, theta_update = "expected_clamp")
 #' }
 update_mixture_prob <- function(pips = NULL, betas = NULL, a = 1, b = 1,
-                                theta_update = c("count", "expected", "expected_clamp")) {
+                                theta_update = c("count", "expected", "expected_clamp"),
+                                theta_floor = 0.001) {
   theta_update <- match.arg(theta_update)
+  if (!is.numeric(theta_floor) || length(theta_floor) != 1L ||
+      theta_floor <= 0 || theta_floor >= 1)
+    stop("theta_floor must be a single number strictly between 0 and 1.")
   switch(theta_update,
     count = {
       if (is.null(betas)) stop("theta_update = 'count' requires 'betas'.")
@@ -70,7 +78,7 @@ update_mixture_prob <- function(pips = NULL, betas = NULL, a = 1, b = 1,
     },
     expected_clamp = {
       if (is.null(pips)) stop("theta_update = 'expected_clamp' requires 'pips'.")
-      max((sum(pips) + a - 1) / (length(pips) + a + b - 2), 0.001)
+      max((sum(pips) + a - 1) / (length(pips) + a + b - 2), theta_floor)
     }
   )
 }
