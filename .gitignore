@@ -1,0 +1,20 @@
+# OS / editor
+.DS_Store
+.Rproj.user/
+.Rhistory
+.RData
+.quarto/
+*_files/
+
+# Machine-local settings (keeps the renv library outside OneDrive)
+.Renviron
+
+# Data lives on OneDrive, not in git
+Data/*
+!Data/Clean_Data.qmd
+!Data/media-1.xlsx
+
+# Analysis outputs
+*.rds
+*.RData
+*.Rdata
