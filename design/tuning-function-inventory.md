@@ -5,7 +5,7 @@ with its purpose and status. Update this file in the same commit as any change
 to a function listed here.
 
 Architecture: `design/tuning-architecture.md`.
-Last updated: 2026-12-02 (initial inventory, before the rewrite).
+Last updated: 2026-12-02 (C++ scoring kernel landed).
 
 Status key
 
@@ -66,6 +66,10 @@ Status key
 | `ipcw_cindex()` | src/cv_fastcrrp.cpp | C++ | static | legacy | Exact C++ translation of `wolbers_c()` given precomputed G | Not reused; `pair_cindex()` with `time_ties = "strict"` must reproduce it. |
 | `cpp_predict_risk()` | src/cv_fastcrrp.cpp | C++ | Rcpp (internal) | current | x_test %*% coef for a lambda path | |
 | `cpp_cv_cindex()` | src/cv_fastcrrp.cpp | C++ | Rcpp (internal) | current | C-index per lambda column, "normal" or "wolbers" | Backend of `cv_fastCrrp_cpp()`. |
+| `pair_cindex()` | src/tune_scores.cpp | C++ | static | current | General pairwise C-index indexed by competing (censor/keep) x weights (none/wolbers/uno) x truncate, with survival::concordance ties or optional strict ties (eqs. 16-19). | Written from scratch; not derived from `src/cv_fastcrrp.cpp`. |
+| `ipcw_brier()` | src/tune_scores.cpp | C++ | static | current | IPCW cause-1 Brier at a single time (eq. 20), gating per section 5.2 of the tex. | Shares `G_Ti_minus` and `G(t)` with the C-index. |
+| `G_at()`, `G_at_minus()`, `inv_factor_gated()`, `pair_weight()`, `row_cif()` | src/tune_scores.cpp | C++ | static | current | Step-function G lookups (binary search), gated single-factor / pair weights, and the row-wise CIF (eq. 21) used by every metric. | |
+| `cpp_tune_scores()` | src/tune_scores.cpp | C++ | Rcpp | current | Scores J pairs on L metrics in one call from precomputed `lp`, `cumhaz`, G and gate; validates every dimension and range. | Metric names unknown to C++; new presets are added entirely in R. |
 
 ## 5. Utilities
 
@@ -127,10 +131,6 @@ Status key
 | `.collapse_stats()` | R/tune_collapse.r | R | no | null / collapsed / adaptive and counts from beta, theta, s0, s1 |
 | `.tune_task()` | R/tune_worker.r | R | no | One parallel unit (split, or split x pair) |
 | `.tune_fit_summary()` | R/tune_worker.r | R | no | Reduce a fit to lp, H0(times), conv, collapse fields |
-| `pair_cindex()` | src/tune_scores.cpp | C++ | static | General pairwise C-index: competing (censor/keep) x weights (none/wolbers/uno) x truncate; survival::concordance ties; optional strict ties |
-| `ipcw_brier()` | src/tune_scores.cpp | C++ | static | IPCW cause-1 Brier at t with gating |
-| G lookup helpers | src/tune_scores.cpp | C++ | static | G(t), G(t-) from a supplied step function, with gate |
-| `cpp_tune_scores()` | src/tune_scores.cpp | C++ | Rcpp | One call scores J pairs on all requested metrics |
 
 ---
 
@@ -138,3 +138,4 @@ Status key
 
 - 2026-12-02: initial inventory of the pre-rewrite stack; planned functions listed.
 - 2026-12-02: design revised (Harrell classic, survival::concordance ties, fresh C++ in src/tune_scores.cpp, IPCW stabilization and ESS, horizon strategies and scope, collapse = not null and at most one PIP > 0.5, flexible select_policy). Planned list updated; src/cv_fastcrrp.cpp helpers marked legacy, not reused.
+- 2026-12-02: C++ scoring kernel implemented in `src/tune_scores.cpp` (`pair_cindex`, `ipcw_brier`, `cpp_tune_scores`, G lookups, `row_cif`). Moved from section 8 "Planned" to section 4 "Prediction and scoring" with status `current`; tests in `tests/testthat/test-tune-scores-cpp.R` and slow R references in `tests/testthat/helper-tune-scores-ref.R`.

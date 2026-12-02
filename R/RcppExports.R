@@ -56,3 +56,61 @@ cpp_cv_cindex <- function(x_test_, coef_, time_test_, status_test_, tuning, eval
     .Call(`_bhCRR_cpp_cv_cindex`, x_test_, coef_, time_test_, status_test_, tuning, evaluation_time, reverse)
 }
 
+#' Scoring kernel for the bhCRR tuning stack
+#'
+#' Evaluates one or more concordance, Brier and integrated Brier metrics
+#' for every hyperparameter pair \code{j = 1, ..., J} with a single
+#' shared censoring estimate. The kernel knows nothing about metric
+#' names: new presets can be added entirely in R by extending the metric
+#' registry that supplies \code{metric_type}, \code{competing},
+#' \code{weights} and \code{truncate}.
+#'
+#' @param time Numeric vector of length n, observed times.
+#' @param status Integer vector of length n with codes 0 (censored),
+#'   1 (cause-1 event) and 2 (competing event).
+#' @param lp Numeric matrix (n x J) of linear predictors, one column per
+#'   grid pair.
+#' @param cumhaz Numeric 3D array of baseline cumulative hazards with
+#'   \code{dim = c(K, J, M)}: \eqn{\Lambda_0(u_k)} at the K evaluation
+#'   times, per pair j, per fitted model m. For per-split scoring
+#'   \code{M = 1}; for pooled CV \code{M} equals the number of folds and
+#'   \code{row_model[i]} indexes the model that predicted row i.
+#' @param row_model Integer vector of length n, 0-based model index per
+#'   row (values in \code{0:(M-1)}).
+#' @param eval_times Strictly increasing positive numeric vector of
+#'   length K. The horizon \eqn{\tau} is \code{eval_times[K]}; it is
+#'   also the evaluation time used by the \code{"cindex"} and
+#'   \code{"brier"} metrics.
+#' @param G_times,G_values Censoring step function:
+#'   \eqn{\hat G(t) = } \code{G_values[k]} for
+#'   \code{G_times[k] <= t < G_times[k+1]}, and \eqn{\hat G(t) = 1} for
+#'   \code{t < G_times[1]}. Computed outside the kernel by
+#'   \code{.ipcw_fit()} and shared by every pair and metric.
+#' @param gate Numeric scalar in \eqn{[0, 1)}. A weight factor
+#'   \eqn{1/\hat G(v)} with \eqn{\hat G(v) <} \code{gate} collapses the
+#'   entire weight to \code{eps_keep}. \code{gate = 0} disables gating;
+#'   any zero factor then skips the pair/row (matches \code{wolbers_c}).
+#' @param eps_keep Non-negative residual weight assigned to gated
+#'   factors.
+#' @param metric_names Character vector of length L; used only as the
+#'   column names of the returned matrix.
+#' @param metric_type Character vector of length L, each entry one of
+#'   \code{"cindex"}, \code{"brier"}, \code{"ibs"}.
+#' @param competing,weights,truncate Parallel character vectors of
+#'   length L describing each concordance metric (ignored for
+#'   \code{"brier"} and \code{"ibs"}): \code{competing} is
+#'   \code{"censor"} or \code{"keep"}; \code{weights} is \code{"none"},
+#'   \code{"wolbers"} or \code{"uno"}; \code{truncate} is \code{"yes"}
+#'   or \code{"no"}.
+#' @param time_ties Either \code{"survival"} (default, implementing the
+#'   \code{survival::concordance} rules) or \code{"strict"} (drops the
+#'   tie terms of \eqn{A_{ij}} to reproduce \code{wolbers_c()}).
+#' @return Numeric matrix with \code{J} rows and \code{L} columns, with
+#'   column names \code{metric_names}; entries are \code{NA} where the
+#'   metric is undefined (zero denominator for a C-index, or an empty
+#'   evaluation set for Brier/IBS).
+#' @keywords internal
+cpp_tune_scores <- function(time, status, lp, cumhaz, row_model, eval_times, G_times, G_values, gate, eps_keep, metric_names, metric_type, competing, weights, truncate, time_ties) {
+    .Call(`_bhCRR_cpp_tune_scores`, time, status, lp, cumhaz, row_model, eval_times, G_times, G_values, gate, eps_keep, metric_names, metric_type, competing, weights, truncate, time_ties)
+}
+
