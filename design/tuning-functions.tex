@@ -1,0 +1,806 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,longtable,tabularx,array}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[round,authoryear]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem*{remark}{Remark}
+
+% ---- notation macros ----
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\I}{\mathbb{I}}
+\newcommand{\bx}{\mathbf{x}}
+\newcommand{\bX}{\mathbf{X}}
+\newcommand{\bbeta}{\boldsymbol{\beta}}
+\newcommand{\hbeta}{\hat{\boldsymbol{\beta}}}
+\newcommand{\Ghat}{\hat{G}}
+\newcommand{\Lam}{\Lambda_{10}}
+\newcommand{\hLam}{\hat{\Lambda}_{10}}
+\newcommand{\hF}{\hat{F}_1}
+\newcommand{\fn}[1]{\texttt{#1}}
+\newcommand{\status}[1]{\textsf{[#1]}}
+\newcommand{\src}[1]{\par\noindent\textit{Source.} #1\par\smallskip}
+\newcommand{\impl}[1]{\par\noindent\textit{Implemented by.} #1\par}
+
+\title{bhCRR hyperparameter tuning:\\ functions, shared notation and sources}
+\author{Sophia Huebler}
+\date{Draft, 2 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note documents every function on the bhCRR tuning path, current and
+planned, in one mathematical notation, and gives the published source for each
+quantity. It accompanies \fn{design/tuning-architecture.md} (the design) and
+\fn{design/tuning-function-inventory.md} (the running function list). Status
+tags follow the inventory: \status{current} is in the package build and on the
+tuning path, \status{legacy} is in the build but will be superseded,
+\status{planned} is designed but not yet written. Where a quantity is defined
+in this package rather than taken from the literature, the source line says so.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{Notation}
+\label{sec:notation}
+
+\begin{longtable}{>{$}l<{$} p{0.66\textwidth}}
+\toprule
+\text{Symbol} & Meaning \\
+\midrule
+\endhead
+n,\ p & Number of subjects, number of predictors. \\
+\bX \in \R^{n\times p},\ \bx_i & Design matrix and its $i$th row (no intercept). \\
+T_i,\ D_i & Observed time and status of subject $i$; $D_i\in\{0,1,2\}$ with
+  $0$ censored, $1$ the event of interest (cause 1), $2$ a competing event. \\
+N_i^1(t) & $\I(T_i\le t,\ D_i=1)$, the cause-1 counting process. \\
+d_1 & Number of cause-1 events in the data set under consideration. \\
+\bbeta,\ \eta_i & Regression coefficients and linear predictor
+  $\eta_i=\bx_i^\top\bbeta$. \\
+\Lam(t) & Baseline cumulative subdistribution hazard for cause 1. \\
+F_1(t\mid \bx) & Cumulative incidence function (CIF) of cause 1. \\
+G(t),\ G(t^-) & Censoring survivor function $P(C>t)$ and its left limit;
+  $\Ghat$ is its reverse Kaplan--Meier estimate (Section~\ref{sec:ipcw}). \\
+\ell(\bbeta) & Fine--Gray log pseudo-partial likelihood
+  (Equation~\ref{eq:fg-loglik}). \\
+s_0 < s_1 & Spike and slab Laplace scales. \\
+\psi(\beta; s) & Laplace density $(2s)^{-1}\exp(-|\beta|/s)$. \\
+\gamma_j,\ \theta & Slab indicator of predictor $j$ and its prior probability
+  $P(\gamma_j=1)=\theta$. \\
+a,\ b & Shape parameters of the $\mathrm{Beta}(a,b)$ prior on $\theta$. \\
+p_j & Posterior inclusion probability (PIP) of predictor $j$. \\
+\kappa_j & Penalty weight of predictor $j$ in the M-step. \\
+\|\bbeta\|_0,\ \mathcal{A}(\bbeta) & Support size and support
+  $\{j:\beta_j\neq 0\}$. \\
+h_j=(s_0^{(j)},s_1^{(j)}),\ J & The $j$th hyperparameter pair of the grid and
+  the grid size. \\
+s=1,\dots,S & Index of a resampling split. \\
+\mathcal{I}_s,\ \mathcal{T}_s & Training multiset (may contain repeats) and
+  test set of split $s$. \\
+\hbeta_{s,j},\ \hF^{(s,j)} & Fit and CIF from training on $\mathcal{I}_s$ at
+  pair $h_j$. \\
+\tau & Evaluation horizon. \\
+0=u_0<u_1<\dots<u_K=\tau & Evaluation time grid (for the integrated Brier
+  score). \\
+r_i & Risk score of subject $i$ used for concordance,
+  $r_i=\hF(\tau\mid\bx_i)$. \\
+g,\ \varepsilon_{\mathrm{keep}} & Weight gate (a probability) and the
+  residual weight of gated terms. \\
+\mathcal{M}_{s,j}^{(m)} & Score of metric $m$ on split $s$ at pair $j$. \\
+\bottomrule
+\end{longtable}
+
+%======================================================================
+\section{Model and fitting}
+\label{sec:fit}
+
+\subsection{Fine--Gray model and pseudo-likelihood}
+
+The subdistribution hazard of cause 1 is modelled as
+$\lambda_1(t\mid\bx)=\lambda_{10}(t)\exp(\bx^\top\bbeta)$, which gives
+\begin{equation}\label{eq:cif}
+F_1(t\mid\bx)=1-\exp\{-\Lam(t)\,e^{\bx^\top\bbeta}\}.
+\end{equation}
+With the risk set $R_i=\{k:T_k\ge T_i\}\cup\{k:T_k<T_i,\ D_k=2\}$ and
+IPCW risk-set weights $\omega_k(t)=\I(T_k\ge t)+\I(T_k<t,\ D_k=2)\,
+\Ghat(t)/\Ghat(T_k)$, the log pseudo-partial likelihood is
+\begin{equation}\label{eq:fg-loglik}
+\ell(\bbeta)=\sum_{i=1}^n \I(D_i=1)\Big[\eta_i-\log\sum_{k\in R_i}\omega_k(T_i)\,e^{\eta_k}\Big].
+\end{equation}
+\src{\citet{fine1999}. Computation by the forward--backward scan of
+\citet{kawaguchi2021jcgs}, as implemented in \fn{fastcmprsk}
+\citep{kawaguchi2021rj}.}
+
+\subsection{Spike-and-slab lasso prior}
+
+\begin{equation}\label{eq:prior}
+\beta_j\mid\gamma_j\ \sim\ \gamma_j\,\psi(\beta_j;s_1)+(1-\gamma_j)\,\psi(\beta_j;s_0),\qquad
+\gamma_j\mid\theta\ \sim\ \mathrm{Bernoulli}(\theta),\qquad
+\theta\ \sim\ \mathrm{Beta}(a,b).
+\end{equation}
+\src{\citet{rockova2018}. The Fine--Gray version with an EM coordinate-descent
+fit is the competing-risks analogue of the spike-and-slab lasso GLM and Cox
+models of \citet{tang2017genetics,tang2017bioinf}.}
+
+\subsection{\fn{dlaplace()} \status{current}}
+Evaluates $\psi(\beta;s)$, on the log scale when requested.
+\impl{\fn{R/utils.r}.}
+
+\subsection{\fn{expected\_inclusion\_probs()}: E-step PIPs \status{current}}
+\begin{equation}\label{eq:pip}
+p_j=P(\gamma_j=1\mid\beta_j,\theta)=
+\frac{\theta\,\psi(\beta_j;s_1)}{\theta\,\psi(\beta_j;s_1)+(1-\theta)\,\psi(\beta_j;s_0)}.
+\end{equation}
+\src{\citet{rockova2018}; the E-step form follows \citet{tang2017genetics}.}
+
+\subsection{\fn{expected\_penalty\_weights()}: E-step penalty weights \status{current}}
+Taking the expectation of $-\log\pi(\beta_j\mid\gamma_j)$ over $\gamma_j$ gives
+\begin{equation}\label{eq:kappa}
+\kappa_j=\mathbb{E}\big[1/S_j\big]=\frac{1-p_j}{s_0}+\frac{p_j}{s_1},
+\qquad S_j=\gamma_j s_1+(1-\gamma_j)s_0 .
+\end{equation}
+\src{\citet{tang2017genetics}, Section ``EM coordinate descent''.}
+
+\subsection{\fn{update\_betas()}: M-step \status{current}}
+\begin{equation}\label{eq:mstep}
+\bbeta^{(t+1)}=\arg\min_{\bbeta}\Big\{-\tfrac1n\ell(\bbeta)+\lambda\sum_{j=1}^p\kappa_j|\beta_j|\Big\},
+\qquad \lambda=1/n,
+\end{equation}
+solved by one weighted lasso call to \fn{fastCrrp} with
+\fn{penalty.factor}$=\kappa$ and \fn{standardize = FALSE}. With $\lambda=1/n$
+the objective is $-\ell(\bbeta)+\sum_j\kappa_j|\beta_j|$, the negative expected
+complete-data log posterior in $\bbeta$, so the M-step is an exact
+conditional maximisation. This relies on \fn{fastCrrp} scaling the loss by
+$1/n$ (its default $\lambda_{\max}$ is a score divided by $n$) and applying
+$\lambda\kappa_j$ without rescaling $\kappa$ (checked in the \fn{fastCrrp} R
+source; the C solver is assumed to follow the same convention).
+\src{\citet{tang2017genetics}; solver \citet{kawaguchi2021jcgs,kawaguchi2021rj}.}
+
+\subsection{\fn{update\_mixture\_prob()}: $\theta$ update \status{current}}
+Three rules, selected by \fn{theta\_update}:
+\begin{align}
+\text{count:}\quad &\theta^{(t+1)}=\frac{a+\|\bbeta^{(t+1)}\|_0}{a+b+p},\label{eq:theta-count}\\
+\text{expected:}\quad &\theta^{(t+1)}=\frac{\sum_j p_j+a-1}{p+a+b-2},\label{eq:theta-exp}\\
+\text{expected\_clamp:}\quad &\theta^{(t+1)}=\max\Big\{\frac{\sum_j p_j+a-1}{p+a+b-2},\ \theta_{\mathrm{floor}}\Big\}.\label{eq:theta-clamp}
+\end{align}
+\src{Equation~\eqref{eq:theta-count}: \citet{rockova2018}.
+Equation~\eqref{eq:theta-exp}: the posterior-mode M-step for $\theta$ under a
+Beta prior, as in EMVS \citep{rockova2014emvs}. Equation~\eqref{eq:theta-clamp}:
+the bounded update of \fn{BhGLM} \citep{yi2019bhglm}, which clamps to
+$[0.01,0.99]$; here only the lower bound is used, with default
+$\theta_{\mathrm{floor}}=0.001$.}
+
+\subsection{\fn{fit\_ssl\_psdh()}: EM driver \status{current}}
+Starting from $\bbeta^{(0)}$ (Section~\ref{sec:init}) and
+$\theta^{(0)}$ (\fn{initial\_sparsity}, default $0.5$), iterate
+\eqref{eq:pip}, \eqref{eq:kappa}, \eqref{eq:mstep}, then the $\theta$ update.
+With $\mathrm{dev}_t=-2\ell(\bbeta^{(t)})$, stop after iteration $t>5$ when
+\begin{equation}\label{eq:conv}
+\frac{|\mathrm{dev}_t-\mathrm{dev}_{t-1}|}{0.1+|\mathrm{dev}_t|}<\epsilon,\qquad
+\mathcal{A}(\bbeta^{(t)})=\mathcal{A}(\bbeta^{(t-1)}),\qquad
+\max_{j\in\mathcal{A}}\frac{|\beta_j^{(t)}-\beta_j^{(t-1)}|}{|\beta_j^{(t-1)}|}<\epsilon,
+\end{equation}
+the last condition being vacuous for an empty support. If \fn{fastCrrp} fails
+to converge, its iteration budget is raised in steps of 200 up to 20000; if it
+still fails, the EM stops with \fn{conv = FALSE}. A final M-step refit with
+Breslow jumps supplies the baseline hazard for prediction.
+\src{Relative deviance criterion: \fn{bmlasso} in \fn{BhGLM}
+\citep{yi2019bhglm}. Support-stability conditions: defined in this package
+(branch \fn{october\_updates}).}
+
+%======================================================================
+\section{Prediction}
+\label{sec:predict}
+
+\subsection{\fn{.baseline\_cumhaz()} \status{planned} and \fn{.predict\_cif()}, \fn{predict.ssl\_psdh()} \status{current}}
+The Breslow-type estimator of the baseline cumulative subdistribution hazard is
+\begin{equation}\label{eq:breslow}
+\hLam(t)=\sum_{i:\,T_i\le t,\ D_i=1}\frac{1}{\sum_{k\in R_i}\omega_k(T_i)\,e^{\hat\eta_k}},
+\end{equation}
+whose jumps are returned by \fn{fastCrrp} as \fn{breslowJump}. Predicted CIF
+for a new row is \eqref{eq:cif} with $\hLam$ and $\hbeta$.
+\fn{.predict\_cif()} evaluates one time; \fn{.baseline\_cumhaz()} returns
+$\hLam(u_1),\dots,\hLam(u_K)$, summing jumps in their stored order so values
+agree bit for bit with \fn{.predict\_cif()}.
+\src{\citet{fine1999}, Section 4 (Breslow-type estimator).}
+
+%======================================================================
+\section{Initialization}
+\label{sec:init}
+
+All initializers return $\bbeta^{(0)}\in\R^p$ computed on the training rows of
+one split only. The lasso fits below solve
+\begin{equation}\label{eq:lasso}
+\hbeta(\lambda)=\arg\min_{\bbeta}\Big\{-\tfrac1n\ell(\bbeta)+\lambda\|\bbeta\|_1\Big\}.
+\end{equation}
+\src{Penalized Fine--Gray regression: \citet{fu2017}; lasso: \citet{tibshirani1996}.}
+
+\subsection{\fn{.default\_init\_lam\_path()} \status{current}}
+Ten values of $\lambda$ equally spaced on the $\log_{10}$ scale from $0.1$ to
+$0.001$. Package default; no source.
+
+\subsection{\fn{.LASSO\_cv()} and \fn{cv\_fastCrrp\_cpp()} \status{current}}
+$k$-fold cross-validation over the path. For fold $v$, the horizon is the
+\fn{eval\_quantile} quantile of training cause-1 times, the test-fold score is
+the Wolbers C-index (Section~\ref{sec:cindex}) of $\bX_{\mathcal{T}_v}\hbeta(\lambda)$,
+and $\hat\lambda=\arg\max_\lambda k^{-1}\sum_v C_v(\lambda)$. The returned
+init is the full-data fit at $\hat\lambda$. Cost: $k+1$ path fits.
+\src{Cross-validation \citep{stone1974}; metric \citet{wolbers2014}.}
+
+\subsection{\fn{.LASSO\_bic()} \status{current}}
+\begin{equation}\label{eq:bic}
+\hat\lambda=\arg\min_{\lambda:\ \|\hbeta(\lambda)\|_0>0,\ \text{converged}}
+\Big\{-2\ell(\hbeta(\lambda))+\log(n)\,\|\hbeta(\lambda)\|_0\Big\}.
+\end{equation}
+Cost: one path fit. The restriction to non-null fits is a package choice.
+\src{\citet{schwarz1978}; BIC tuning of penalized Fine--Gray models as in
+\citet{fu2017}.}
+
+\subsection{\fn{.LASSO\_fixed()} \status{planned}}
+$\bbeta^{(0)}=\hbeta(\lambda_0)$ from \eqref{eq:lasso} at a user-supplied
+$\lambda_0$. Cost: one single-$\lambda$ fit. Package option; no source.
+
+\subsection{\fn{.zero\_init()} \status{current}}
+$\bbeta^{(0)}=\mathbf{0}$. With $\bbeta=\mathbf 0$, \eqref{eq:pip} gives
+$p_j=\theta s_0/\{\theta s_0+(1-\theta)s_1\}$ for every $j$, which is small
+when $s_0\ll s_1$, so the first M-step is close to a uniform lasso at
+$\lambda=1/(ns_0)$. This is why null starts are prone to the collapse of
+Section~\ref{sec:collapse}.
+
+\subsection{Chaining across the grid (\fn{chain = TRUE}) \status{planned}}
+Within split $s$, $\bbeta^{(0)}_{s,1}$ is the split's init and
+$\bbeta^{(0)}_{s,j}=\hbeta_{s,j-1}$ for $j>1$, reverting to the last successful
+fit after a failure. This reproduces \fn{warm\_start = TRUE} in
+\fn{bhcrr\_cv()}.
+\src{Warm starts along a regularization path: \citet{friedman2010}.}
+
+\subsection{\fn{bhcrr\_tune\_init()}, \fn{.tune\_split\_init()} \status{planned}}
+Specify and dispatch the strategies above (and a supplied vector, list or
+function). No mathematical content beyond this section.
+
+%======================================================================
+\section{Censoring weights}
+\label{sec:ipcw}
+
+\subsection{\fn{.ipcw\_fit()} \status{planned}: reverse Kaplan--Meier}
+On an evaluation set $\mathcal{E}$ (the test rows, all $n$ rows of a group for
+pooled CV, or the training rows when \fn{cens\_source = "train"}),
+\begin{equation}\label{eq:rkm}
+\Ghat(t)=\prod_{u\le t}\Big(1-\frac{\#\{i\in\mathcal E:\ T_i=u,\ D_i=0\}}{\#\{i\in\mathcal E:\ T_i\ge u\}}\Big),
+\end{equation}
+treating censoring as the event and any observed event (cause 1 or 2) as
+censored. $\Ghat(t^-)$ is the left limit. \fn{.ipcw\_fit()} returns the step
+function, the resolved gate and the ESS (below). The legacy C++ helper
+\fn{km\_censoring()} and \fn{wolbers\_c()} compute the same estimator
+\status{legacy}.
+\src{\citet{kaplan1958}; reverse Kaplan--Meier for the censoring distribution
+\citep{schemper1996}; its use for IPC weights \citep{gerds2006}.}
+
+\subsection{Weight gating (\fn{ipcw\_control(stabilize = g)}) \status{planned}}
+Any weight factor $1/\Ghat(v)$ with $\Ghat(v)<g$ makes the weight
+$\varepsilon_{\mathrm{keep}}$ (default machine precision): the term is kept
+with negligible weight instead of being dropped. For pair weights the gate is
+applied to the index case's factor $\Ghat(T_i^-)$; for Brier weights to each
+row's factor. Gated weights are bounded by $g^{-2}$ (pairs) or $g^{-1}$ (Brier).
+\src{Adapted from the gated Uno weights of the \fn{randomForestSRC} vignette
+\citep{ishwaran2025uno}.}
+
+\subsection{\fn{.ess()} and \fn{ess\_gate()} \status{planned}}
+Over cause-1 events in $\mathcal E$ let $w_i(g)=\Ghat(T_i^-)^{-2}\,\I\{\Ghat(T_i^-)\ge g\}$.
+The Kish effective sample size and the target are
+\begin{equation}\label{eq:ess}
+\mathrm{ESS}(g)=\frac{\big(\sum_i w_i(g)\big)^2}{\sum_i w_i(g)^2},\qquad
+\mathrm{ESS}^{\ast}=\max\{\mathrm{ess\_min},\ \lceil \mathrm{ess\_frac}\cdot d_1\rceil\},
+\end{equation}
+and \fn{ess\_gate()} selects $g^\ast=\min\{g\in\{0\}\cup\{\Ghat(T_i^-)\}:
+\mathrm{ESS}(g)\ge\mathrm{ESS}^\ast\}$, equivalently dropping the largest
+weights until the target holds. Defaults $\mathrm{ess\_frac}=0.2$,
+$\mathrm{ess\_min}=20$. ESS at the chosen gate (at $g=0$ when no gate is used)
+is reported for every evaluation set.
+\src{ESS \citep{kish1965}; target and selection rule from
+\citet{ishwaran2025uno}.}
+
+%======================================================================
+\section{Evaluation horizon}
+\label{sec:horizon}
+
+\subsection{\fn{horizon\_quantile()} \status{planned}}
+$\tau=Q_q\big(\{T_i: D_i=1\}\big)$, the sample $q$ quantile (R type 7) of
+cause-1 times, default $q=0.5$. Replaces \fn{eval\_quantile}. Package
+convention; no source.
+
+\subsection{\fn{horizon\_ess()} \status{planned}}
+$\tau=\max\{T_i: D_i=1,\ \Ghat(T_i^-)\ge g^\ast\}$, with $g^\ast$ from
+\eqref{eq:ess}: the latest cause-1 time whose weight survives the ESS gate.
+\src{Defined in this package from the gate of \citet{ishwaran2025uno}, whose
+rule stabilises weights and was not designed to choose a horizon.}
+
+\subsection{Scope and \fn{.resolve\_horizon()}, \fn{.tune\_eval\_spec()} \status{planned}}
+Under \fn{horizon\_scope = "global"} the strategy is applied once to all $n$
+rows (outcomes only, no fitted model) and every split is scored at that
+$\tau$. Under \fn{"split"} it is applied to each $\mathcal I_s$ and split $s$
+is scored at $\tau_s$; this is allowed only with mean aggregation
+(Section~\ref{sec:aggregate}). The evaluation grid is
+$u_k=k\tau/K$, $k=1,\dots,K$ (default $K=50$), or a user grid with
+$u_K=\tau$.
+
+%======================================================================
+\section{Concordance}
+\label{sec:cindex}
+
+\subsection{\fn{pair\_cindex()} in \fn{src/tune\_scores.cpp} \status{planned}}
+A general pairwise C-index indexed by three factors: \emph{competing}
+$\in\{\text{censor},\text{keep}\}$, \emph{weights}
+$\in\{\text{none},\text{wolbers},\text{uno}\}$ and \emph{truncate}
+$\in\{\text{yes},\text{no}\}$. Index cases are
+$\mathcal{K}=\{i: D_i=1\}$, restricted to $T_i\le\tau$ under truncation. For
+$i\in\mathcal K$ and $j\neq i$ define the comparable-pair indicators
+\begin{align}
+A_{ij}&=\I(T_i<T_j)\;+\;\I(T_i=T_j,\ D_j=0)\;+\;\I(T_i=T_j,\ D_j=2,\ \text{competing}=\text{censor}),\label{eq:Aij}\\
+B_{ij}&=\I(T_j\le T_i,\ D_j=2,\ \text{competing}=\text{keep}).\label{eq:Bij}
+\end{align}
+Tied cause-1 times are not comparable. With \fn{time\_ties = "strict"}, the tie
+terms in \eqref{eq:Aij} are dropped, so $A_{ij}=\I(T_i<T_j)$, which reproduces
+\fn{wolbers\_c()}. The pair weights are
+\begin{equation}\label{eq:pairw}
+W_{ij}=\begin{cases}
+1 & \text{none},\\[2pt]
+A_{ij}\big/\{\Ghat(T_i^-)\Ghat(T_i)\}+B_{ij}\big/\{\Ghat(T_i^-)\Ghat(T_j^-)\} & \text{wolbers},\\[2pt]
+A_{ij}\big/\Ghat(T_i^-)^2+B_{ij}\big/\{\Ghat(T_i^-)\Ghat(T_j^-)\} & \text{uno},
+\end{cases}
+\end{equation}
+gated as in Section~\ref{sec:ipcw}. With $Q_{ij}=\I(r_i>r_j)+\tfrac12\I(r_i=r_j)$,
+\begin{equation}\label{eq:cindex}
+\hat C=\frac{\sum_{i\in\mathcal K}\sum_{j\neq i}W_{ij}(A_{ij}+B_{ij})\,Q_{ij}}
+{\sum_{i\in\mathcal K}\sum_{j\neq i}W_{ij}(A_{ij}+B_{ij})},
+\end{equation}
+and $\hat C$ is undefined (NA) when the denominator is $0$. Orientation is fixed:
+a higher predicted risk for the earlier cause-1 case is concordant.
+\src{Tie conventions (event before censoring at a tied time; half credit for
+tied predictions; tied event times excluded) follow \fn{survival::concordance}
+\citep{therneau2024concordance}.}
+
+\subsection{Presets in the metric registry \status{planned}}
+\begin{center}\small
+\begin{tabular}{lllll}
+\toprule
+Name & competing & weights & truncate & Source\\
+\midrule
+\fn{harrell} & censor & none & no & \citet{harrell1982,harrell1996}\\
+\fn{wolbers} & keep & wolbers & yes & \citet{wolbers2014}\\
+\fn{uno\_cr} (later) & keep & uno & yes & \citet{uno2011,ishwaran2025uno}\\
+\bottomrule
+\end{tabular}
+\end{center}
+\fn{harrell} is the classical cause-specific index, treating competing events
+as censored. \fn{wolbers} keeps subjects with an earlier competing event
+comparable to a cause-1 case, as if they never fail from cause 1
+\citep{wolbers2009}, and adds IPC weights \citep{wolbers2014}. All presets use
+$r_i=\hF(\tau\mid\bx_i)$ (Section~\ref{sec:kernel}).
+
+\subsection{Legacy implementations \status{legacy}}
+\begin{itemize}[leftmargin=*]
+\item \fn{wolbers\_c()} (R) and \fn{ipcw\_cindex()} (C++): the \fn{wolbers}
+preset with strict ties, $\Ghat$ fitted on the scored rows.
+\item \fn{harrell\_cindex()} (C++): competing events censored, unweighted,
+untruncated, but every tied-time pair is skipped and, with the default
+\fn{reverse = FALSE}, $\I(r_i<r_j)$ is counted as concordant, the protective
+orientation. Not reused.
+\item \fn{cpp\_cv\_cindex()}, \fn{cpp\_predict\_risk()}: apply the above to
+$\bX_{\text{test}}\hbeta(\lambda)$ over a lambda path.
+\end{itemize}
+
+%======================================================================
+\section{Brier score and integrated Brier score}
+\label{sec:brier}
+
+\subsection{\fn{ipcw\_brier()} \status{planned}}
+For an evaluation set $\mathcal E$ of size $n_{\mathcal E}$,
+\begin{equation}\label{eq:brier}
+\widehat{\mathrm{BS}}(t)=\frac1{n_{\mathcal E}}\sum_{i\in\mathcal E}\hat W_i(t)\big\{N_i^1(t)-\hF(t\mid\bx_i)\big\}^2,\qquad
+\hat W_i(t)=\frac{\I(T_i\le t,\ D_i\neq0)}{\Ghat(T_i^-)}+\frac{\I(T_i>t)}{\Ghat(t)},
+\end{equation}
+so subjects censored before $t$ get weight $0$; gating as in
+Section~\ref{sec:ipcw}. Lower is better.
+\src{\citet{graf1999}; left-limit weights \citet{gerds2006}; competing-risks
+extension \citet{schoop2011}.}
+
+\subsection{Integrated Brier score \status{planned}}
+\begin{equation}\label{eq:ibs}
+\widehat{\mathrm{IBS}}(\tau)=\frac1\tau\int_0^\tau\widehat{\mathrm{BS}}(t)\,dt
+\approx\frac1\tau\sum_{k=1}^K\frac{u_k-u_{k-1}}{2}\big\{\widehat{\mathrm{BS}}(u_k)+\widehat{\mathrm{BS}}(u_{k-1})\big\},
+\qquad \widehat{\mathrm{BS}}(0)=0.
+\end{equation}
+\src{\citet{graf1999}; trapezoid quadrature is a package choice.}
+
+%======================================================================
+\section{Scoring kernel}
+\label{sec:kernel}
+
+\subsection{\fn{cpp\_tune\_scores()}, \fn{.score\_lp()}, \fn{bhcrr\_score()} \status{planned}}
+A fitted model is summarised on $\mathcal E$ by $\hat\eta_i$ and
+$\hLam(u_1),\dots,\hLam(u_K)$. When rows come from $M$ different models (pooled
+CV, one model per fold), $m(i)$ indexes the model that predicted row $i$ and
+\begin{equation}\label{eq:rowcif}
+\hF(t\mid\bx_i)=1-\exp\{-\hLam^{(m(i))}(t)\,e^{\hat\eta_i}\},\qquad r_i=\hF(\tau\mid\bx_i).
+\end{equation}
+One call evaluates \eqref{eq:cindex}, \eqref{eq:brier} and \eqref{eq:ibs} for
+all $J$ pairs with a single $\Ghat$.
+
+\begin{remark}[Why CIF, and why one horizon when pooling]
+Within one model, ordering by $r_i$ equals ordering by $\hat\eta_i$ when
+$\hLam(\tau)>0$. Across fold models $\hat\eta_i$ has no common scale, so pooled
+pairs are ranked on absolute risk at a common time. A fold-specific $\tau_v$
+would compare $\hF^{(a)}(\tau_a\mid\bx_i)$ with $\hF^{(b)}(\tau_b\mid\bx_j)$;
+since $F_1$ increases in $t$, the row from the fold with the later horizon is
+ranked riskier for reasons unrelated to the model, and the truncation
+$T_i\le\tau$ is undefined for the pair. Hence pooled aggregation requires a
+global horizon.
+\end{remark}
+
+%======================================================================
+\section{Resampling}
+\label{sec:resample}
+
+\subsection{\fn{bhcrr\_make\_folds()} \status{current}, \fn{.make\_foldid()}, \fn{bhcrr\_resample\_cv()} \status{planned}}
+For repetitions $k=1,\dots,R$, a fold label $f_{ik}\in\{1,\dots,V\}$ is drawn,
+stratified on $\I(D_i=1)$, on $D_i$, or not at all. Split $(k,v)$ has
+$\mathcal I=\{i:f_{ik}\neq v\}$ and $\mathcal T=\{i:f_{ik}=v\}$; within a
+repetition the test sets partition $\{1,\dots,n\}$. Stratification uses
+\fn{rsample::vfold\_cv} with pooling of small strata.
+\src{\citet{stone1974}; stratified folds \citet{kohavi1995}.}
+
+\subsection{\fn{bhcrr\_resample\_boot()}, \fn{bhcrr\_splits()} \status{planned}}
+For $b=1,\dots,B$, $\mathcal I_b=(i_1,\dots,i_n)$ with $i_\ell$ drawn uniformly
+with replacement (within each stratum $h$, $n_h$ draws from stratum $h$), and
+$\mathcal T_b=\{1,\dots,n\}\setminus\mathcal I_b$. Since
+$P(i\in\mathcal T_b)=(1-1/n)^n\to e^{-1}\approx0.368$, each fit sees about
+$0.632\,n$ distinct subjects. The score is the mean of out-of-bag scores. The
+.632 and .632+ estimators, which blend this with the apparent (full-data)
+score, are not implemented.
+\src{Out-of-bag (leave-one-out bootstrap) error \citet{efron1983},
+\citet{breiman1996oob}; .632+ \citet{efron1997}; stratified bootstrap
+\citet{davison1997}.}
+
+%======================================================================
+\section{Aggregation and selection}
+\label{sec:aggregate}
+
+\subsection{Pooled CV \status{current in \fn{bhcrr\_cv()}, planned in \fn{bhcrr\_tune()}}}
+For repetition $k$ and pair $j$, stack the test predictions of all folds and
+score once on all $n$ rows, with $m(i)=f_{ik}$ in \eqref{eq:rowcif} and $\Ghat$
+fitted on all $n$ rows:
+\begin{equation}\label{eq:pooled}
+P^{(m)}_{k,j}=\mathcal{M}^{(m)}\big(\{T_i,D_i,\hat{F}^{(k,f_{ik})}_{1,j}(\cdot\mid\bx_i)\}_{i=1}^n\big),\qquad
+\bar P^{(m)}_j=\frac1R\sum_k P^{(m)}_{k,j},
+\end{equation}
+reported with $\mathrm{sd}_k(P^{(m)}_{k,j})$ and the mean within-repetition sd
+of the per-fold scores $\mathcal M^{(m)}_{(k,v),j}$.
+\src{Pooling cross-validated predictions before computing a discrimination
+measure: \citet{simon2011}.}
+
+\subsection{Mean aggregation \status{planned}}
+$\bar{\mathcal M}^{(m)}_j=S^{-1}\sum_s\mathcal M^{(m)}_{s,j}$ with
+$\mathrm{sd}_s(\mathcal M^{(m)}_{s,j})$. Used for the bootstrap, and for CV
+when requested or when horizons are split-specific.
+
+\subsection{\fn{.tune\_select()} \status{planned}}
+With a selection metric $m^\ast$ of direction $\pm1$ and an eligible set
+$\mathcal{E}_{\mathrm{pol}}\subseteq\{1,\dots,J\}$ from \fn{select\_policy}
+(all pairs; pairs with $\pi^{\mathrm{col}}_j\le c$; pairs with
+$\pi^{\mathrm{col}}_j+\pi^{\mathrm{null}}_j\le c$; or a user function, with the
+proportions of Section~\ref{sec:collapse}),
+\begin{equation}
+j^\ast=\arg\max_{j\in\mathcal E_{\mathrm{pol}}}\ \pm\,\bar{\mathcal M}^{(m^\ast)}_j .
+\end{equation}
+Package definition; no source.
+
+%======================================================================
+\section{Collapse diagnostics}
+\label{sec:collapse}
+
+\subsection{\fn{.collapse\_stats()} \status{planned}}
+For a fit with final $(\hbeta,\hat\theta)$ at $(s_0,s_1)$, recompute
+$\tilde p_j$ from \eqref{eq:pip} at $(\hbeta,\hat\theta)$ (the stored PIPs come
+from the last E-step and lag $\hbeta$ by one iteration). With threshold
+$\pi_0=0.5$ and $q_{\max}=1$:
+\begin{equation}
+n_{\mathrm{nz}}=\|\hbeta\|_0,\quad
+n_{\mathrm{slab}}=\#\{j:\tilde p_j>\pi_0\},\quad
+n_{\mathrm{spike,nz}}=\#\{j:\hat\beta_j\neq0,\ \tilde p_j\le\pi_0\},
+\end{equation}
+plus $\max_j\tilde p_j$, $\sum_j\tilde p_j$ and $\hat\theta$.
+
+\begin{definition}[Collapse]
+A fit is \emph{null} if $n_{\mathrm{nz}}=0$, \emph{collapsed} if
+$n_{\mathrm{nz}}>0$ and $n_{\mathrm{slab}}\le q_{\max}$, and \emph{adaptive}
+otherwise. Per pair, $\pi^{\mathrm{col}}_j$, $\pi^{\mathrm{null}}_j$ and
+$\pi^{\mathrm{ad}}_j$ are the proportions over splits.
+\end{definition}
+\src{Definition from this package. Motivation: the spike-and-slab lasso adapts
+only through coefficients that leave the spike \citep{rockova2018}.}
+
+\begin{proposition}[A collapsed fit is a near-uniform lasso]
+If $\tilde p_j\le\delta$ for all $j$, then by \eqref{eq:kappa}
+$\kappa_j=s_0^{-1}\{1-p_j(1-s_0/s_1)\}\in\big[s_0^{-1}(1-\delta),\,s_0^{-1}\big]$,
+so the M-step \eqref{eq:mstep} is the lasso \eqref{eq:lasso} at
+$\lambda=1/(ns_0)$ with penalty factors perturbed by a relative amount at most
+$\delta$. With $q_{\max}=1$ one coefficient may have $\kappa_j$ near $1/s_1$,
+which gives a lasso with one lightly penalised coefficient.
+\end{proposition}
+
+\subsection{\fn{bhcrr\_collapse()} \status{planned}}
+Returns the fields above and, with \fn{check\_lasso = TRUE}, fits
+$\hbeta^{L}=\hbeta\{1/(ns_0)\}$ from \eqref{eq:lasso} and reports the support
+Jaccard index
+$\mathcal J=|\mathcal A(\hbeta)\cap\mathcal A(\hbeta^L)|/|\mathcal A(\hbeta)\cup\mathcal A(\hbeta^L)|$
+(defined as $1$ when both supports are empty) and $\max_j|\hat\beta_j-\hat\beta^L_j|$.
+\src{\citet{jaccard1912}.}
+
+%======================================================================
+\section{Orchestration}
+\label{sec:orchestrate}
+
+\subsection{\fn{bhcrr\_tune()}, \fn{.tune\_task()}, \fn{.tune\_fit\_summary()} \status{planned}}
+
+\begin{algorithm}[h]
+\caption{\fn{bhcrr\_tune}}
+\begin{algorithmic}[1]
+\Require $\bX$, $(T_i,D_i)$, grid $\{h_j\}_{j=1}^J$, splits $\{(\mathcal I_s,\mathcal T_s)\}_{s=1}^S$, control
+\State Resolve $\tau$ (global) or $\{\tau_s\}$ (split) and the grid $u_1,\dots,u_K$ \Comment{Section~\ref{sec:horizon}}
+\For{$s=1,\dots,S$} \Comment{in parallel}
+  \State $\bbeta^{(0)}_s\gets$ initializer on $\mathcal I_s$ \Comment{Section~\ref{sec:init}}
+  \State Fit $\Ghat_s$ on the evaluation rows \Comment{Section~\ref{sec:ipcw}}
+  \For{$j=1,\dots,J$} \Comment{in parallel unless chained}
+    \State $\hbeta_{s,j}\gets$ \fn{fit\_ssl\_psdh} on $\mathcal I_s$ at $h_j$ from $\bbeta^{(0)}_{s,j}$
+    \State Keep $\hat\eta_i$ for $i\in\mathcal T_s$, $\hLam(u_k)$, convergence, collapse fields
+    \State $\mathcal M^{(m)}_{s,j}\gets$ scores on $\mathcal T_s$ \Comment{Section~\ref{sec:kernel}}
+  \EndFor
+\EndFor
+\State Pooled scores per repetition (CV, global $\tau$) or means over splits \Comment{Section~\ref{sec:aggregate}}
+\State Per-pair collapse proportions; $j^\ast$ by the selection policy
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{\fn{bhcrr\_cv()} \status{legacy}}
+The special case with CV splits, the \fn{lasso\_cv} or another initializer,
+\fn{chain} given by \fn{warm\_start}, the \fn{wolbers} preset with strict
+ties, a global $\tau$ (supplied or the median of all cause-1 times), no gating,
+$\Ghat$ fitted on the scored rows, and pooled aggregation. Selection maximises
+$\bar P_j$. It records neither $\hat\theta$ nor PIPs, so collapse cannot be
+assessed from its output.
+
+%======================================================================
+\appendix
+\section{Function index}
+
+{\footnotesize
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.34\textwidth} >{\raggedright\arraybackslash}p{0.21\textwidth} >{\raggedright\arraybackslash}p{0.09\textwidth} >{\raggedright\arraybackslash}p{0.23\textwidth}}
+\toprule
+Function & File & Status & Section and source\\
+\midrule
+\endhead
+\fn{fit\_ssl\_psdh} & fit\_ssl\_psdh.r & current & \ref{sec:fit}; \citet{rockova2018,tang2017genetics}\\
+\fn{expected\_inclusion\_probs} & expected\_inclusion\_probs.r & current & Eq.~\eqref{eq:pip}; \citet{rockova2018}\\
+\fn{expected\_penalty\_weights} & expected\_penalty\_weights.r & current & Eq.~\eqref{eq:kappa}; \citet{tang2017genetics}\\
+\fn{update\_betas} & update\_betas.r & current & Eq.~\eqref{eq:mstep}; \citet{kawaguchi2021jcgs}\\
+\fn{update\_mixture\_prob} & update\_mixture\_prob.r & current & Eqs.~\eqref{eq:theta-count}--\eqref{eq:theta-clamp}\\
+\fn{dlaplace} & utils.r & current & \ref{sec:fit}\\
+\fn{predict.ssl\_psdh}, \fn{.predict\_cif} & predict.r & current & Eq.~\eqref{eq:breslow}; \citet{fine1999}\\
+\fn{.baseline\_cumhaz} & predict.r & planned & Eq.~\eqref{eq:breslow}\\
+\fn{.default\_init\_lam\_path} & init\_methods.r & current & \ref{sec:init}\\
+\fn{.LASSO\_cv}, \fn{cv\_fastCrrp\_cpp} & init\_methods.r, cv\_fastCrrp\_cpp.r & current & \ref{sec:init}; \citet{stone1974,wolbers2014}\\
+\fn{.LASSO\_bic} & init\_methods.r & current & Eq.~\eqref{eq:bic}; \citet{schwarz1978,fu2017}\\
+\fn{.LASSO\_fixed} & tune\_init.r & planned & Eq.~\eqref{eq:lasso}\\
+\fn{.zero\_init} & init\_methods.r & current & \ref{sec:init}\\
+\fn{bhcrr\_tune\_init}, \fn{.tune\_split\_init} & tune\_init.r & planned & \ref{sec:init}; \citet{friedman2010}\\
+\fn{ipcw\_control}, \fn{.ipcw\_fit} & tune\_ipcw.r & planned & Eq.~\eqref{eq:rkm}; \citet{kaplan1958,gerds2006}\\
+\fn{ess\_gate}, \fn{.ess} & tune\_ipcw.r & planned & Eq.~\eqref{eq:ess}; \citet{kish1965,ishwaran2025uno}\\
+\fn{horizon\_quantile}, \fn{horizon\_ess}, \fn{.resolve\_horizon} & tune\_ipcw.r & planned & \ref{sec:horizon}\\
+\fn{.tune\_eval\_spec} & tune.r & planned & \ref{sec:horizon}\\
+\fn{pair\_cindex} & tune\_scores.cpp & planned & Eq.~\eqref{eq:cindex}; \citet{harrell1996,wolbers2014,uno2011}\\
+\fn{ipcw\_brier} & tune\_scores.cpp & planned & Eqs.~\eqref{eq:brier}, \eqref{eq:ibs}; \citet{graf1999,schoop2011}\\
+\fn{cpp\_tune\_scores}, \fn{.score\_lp}, \fn{bhcrr\_score} & tune\_scores.cpp, tune\_metrics.r & planned & \ref{sec:kernel}\\
+\fn{.tune\_metrics} & tune\_metrics.r & planned & \ref{sec:cindex} presets\\
+\fn{wolbers\_c} & wolbers\_c.r & legacy & \ref{sec:cindex}; \citet{wolbers2014}\\
+\fn{km\_censoring}, \fn{cpp\_km\_censoring} & cv\_fastcrrp.cpp & legacy & Eq.~\eqref{eq:rkm}\\
+\fn{ipcw\_cindex}, \fn{harrell\_cindex}, \fn{cpp\_cv\_cindex}, \fn{cpp\_predict\_risk} & cv\_fastcrrp.cpp & legacy & \ref{sec:cindex}\\
+\fn{bhcrr\_make\_folds}, \fn{.make\_foldid} & cv\_helpers.r & current / planned & \ref{sec:resample}; \citet{stone1974}\\
+\fn{bhcrr\_resample\_cv}, \fn{bhcrr\_resample\_boot}, \fn{bhcrr\_splits} & tune\_resample.r & planned & \ref{sec:resample}; \citet{efron1983}\\
+\fn{.tune\_select} & tune\_control.r & planned & \ref{sec:aggregate}\\
+\fn{.collapse\_stats}, \fn{bhcrr\_collapse} & tune\_collapse.r & planned & \ref{sec:collapse}; \citet{jaccard1912}\\
+\fn{bhcrr\_tune}, \fn{.tune\_task}, \fn{.tune\_fit\_summary} & tune.r, tune\_worker.r & planned & \ref{sec:orchestrate}; \citet{simon2011}\\
+\fn{bhcrr\_cv}, \fn{.cv\_fold\_path}, \fn{.cv\_fold\_init} & cv.r, cv\_helpers.r & legacy & \ref{sec:orchestrate}\\
+\bottomrule
+\end{longtable}}
+
+\section{Functions without mathematical content or outside this note}
+
+{\raggedright
+\begin{itemize}[leftmargin=*]
+\item Argument handling and display, no mathematics: \fn{bhcrr\_cv\_control},
+\fn{bhcrr\_tune\_control}, \fn{.validate\_fit\_args}, \fn{.validate\_init},
+\fn{.resolve\_init\_method}, \fn{.tune\_grid}, \fn{bhcrr\_grid} and \fn{.cv\_grid}
+(Cartesian product of $s_0$ and $s_1$ values with $s_1>s_0$, ordered by $s_1$
+then ascending $s_0$), all \fn{print} and \fn{summary} methods,
+\fn{\%||\%}, \fn{.dedupe\_warnings}.
+\item Probably unused: \fn{leave\_one\_out\_mean} (the leave-one-out $\theta$
+was dropped in November 2026).
+\item Grid generation and autotuning (\fn{R/autotune.r},
+\fn{R/cv\_grid\_diagnostics.r}, \fn{R/cv\_grid\_diagnostics2.r}): a separate
+workstream, to be documented with it. Their zero-gap and threshold
+calculations follow \citet{rockova2018}, Section 2.
+\end{itemize}
+}
+
+%======================================================================
+\begin{thebibliography}{99}
+
+\bibitem[Breiman(1996)]{breiman1996oob}
+Breiman, L. (1996). Out-of-bag estimation. Technical report, Department of
+Statistics, University of California, Berkeley.
+
+\bibitem[Davison and Hinkley(1997)]{davison1997}
+Davison, A.~C. and Hinkley, D.~V. (1997). \emph{Bootstrap Methods and Their
+Application}. Cambridge University Press.
+
+\bibitem[Efron(1983)]{efron1983}
+Efron, B. (1983). Estimating the error rate of a prediction rule: improvement
+on cross-validation. \emph{Journal of the American Statistical Association},
+78(382):316--331.
+
+\bibitem[Efron and Tibshirani(1997)]{efron1997}
+Efron, B. and Tibshirani, R. (1997). Improvements on cross-validation: the
+.632+ bootstrap method. \emph{Journal of the American Statistical Association},
+92(438):548--560.
+
+\bibitem[Fine and Gray(1999)]{fine1999}
+Fine, J.~P. and Gray, R.~J. (1999). A proportional hazards model for the
+subdistribution of a competing risk. \emph{Journal of the American Statistical
+Association}, 94(446):496--509.
+
+\bibitem[Friedman et~al.(2010)]{friedman2010}
+Friedman, J., Hastie, T. and Tibshirani, R. (2010). Regularization paths for
+generalized linear models via coordinate descent. \emph{Journal of Statistical
+Software}, 33(1):1--22.
+
+\bibitem[Fu et~al.(2017)]{fu2017}
+Fu, Z., Parikh, C.~R. and Zhou, B. (2017). Penalized variable selection in
+competing risks regression. \emph{Lifetime Data Analysis}, 23(3):353--376.
+
+\bibitem[Gerds and Schumacher(2006)]{gerds2006}
+Gerds, T.~A. and Schumacher, M. (2006). Consistent estimation of the expected
+Brier score in general survival models with right-censored event times.
+\emph{Biometrical Journal}, 48(6):1029--1040.
+
+\bibitem[Graf et~al.(1999)]{graf1999}
+Graf, E., Schmoor, C., Sauerbrei, W. and Schumacher, M. (1999). Assessment and
+comparison of prognostic classification schemes for survival data.
+\emph{Statistics in Medicine}, 18(17--18):2529--2545.
+
+\bibitem[Harrell et~al.(1982)]{harrell1982}
+Harrell, F.~E., Califf, R.~M., Pryor, D.~B., Lee, K.~L. and Rosati, R.~A.
+(1982). Evaluating the yield of medical tests. \emph{JAMA}, 247(18):2543--2546.
+
+\bibitem[Harrell et~al.(1996)]{harrell1996}
+Harrell, F.~E., Lee, K.~L. and Mark, D.~B. (1996). Multivariable prognostic
+models: issues in developing models, evaluating assumptions and adequacy, and
+measuring and reducing errors. \emph{Statistics in Medicine}, 15(4):361--387.
+
+\bibitem[Ishwaran and Kogalur(2025)]{ishwaran2025uno}
+Ishwaran, H. and Kogalur, U.~B. (2025). Uno IPCW concordance. Vignette for the
+R package \texttt{randomForestSRC}.
+\url{https://www.randomforestsrc.org/articles/uno.html}.
+
+\bibitem[Jaccard(1912)]{jaccard1912}
+Jaccard, P. (1912). The distribution of the flora in the alpine zone.
+\emph{New Phytologist}, 11(2):37--50.
+
+\bibitem[Kaplan and Meier(1958)]{kaplan1958}
+Kaplan, E.~L. and Meier, P. (1958). Nonparametric estimation from incomplete
+observations. \emph{Journal of the American Statistical Association},
+53(282):457--481.
+
+\bibitem[Kawaguchi et~al.(2021a)]{kawaguchi2021jcgs}
+Kawaguchi, E.~S., Shen, J.~I., Suchard, M.~A. and Li, G. (2021). Scalable
+algorithms for large competing risks data. \emph{Journal of Computational and
+Graphical Statistics}, 30(3):685--693.
+
+\bibitem[Kawaguchi et~al.(2021b)]{kawaguchi2021rj}
+Kawaguchi, E.~S., Shen, J.~I., Li, G. and Suchard, M.~A. (2021). A fast and
+scalable implementation method for competing risks data with the R package
+fastcmprsk. \emph{The R Journal}, 13(1). doi:10.32614/RJ-2021-010.
+
+\bibitem[Kish(1965)]{kish1965}
+Kish, L. (1965). \emph{Survey Sampling}. Wiley, New York.
+
+\bibitem[Kohavi(1995)]{kohavi1995}
+Kohavi, R. (1995). A study of cross-validation and bootstrap for accuracy
+estimation and model selection. In \emph{Proceedings of the 14th International
+Joint Conference on Artificial Intelligence}, 1137--1143.
+
+\bibitem[Ro\v{c}kov\'a and George(2014)]{rockova2014emvs}
+Ro\v{c}kov\'a, V. and George, E.~I. (2014). EMVS: the EM approach to Bayesian
+variable selection. \emph{Journal of the American Statistical Association},
+109(506):828--846.
+
+\bibitem[Ro\v{c}kov\'a and George(2018)]{rockova2018}
+Ro\v{c}kov\'a, V. and George, E.~I. (2018). The spike-and-slab LASSO.
+\emph{Journal of the American Statistical Association}, 113(521):431--444.
+
+\bibitem[Schemper and Smith(1996)]{schemper1996}
+Schemper, M. and Smith, T.~L. (1996). A note on quantifying follow-up in
+studies of failure time. \emph{Controlled Clinical Trials}, 17(4):343--346.
+
+\bibitem[Schoop et~al.(2011)]{schoop2011}
+Schoop, R., Beyersmann, J., Schumacher, M. and Binder, H. (2011). Quantifying
+the predictive accuracy of time-to-event models in the presence of competing
+risks. \emph{Biometrical Journal}, 53(1):88--112.
+
+\bibitem[Schwarz(1978)]{schwarz1978}
+Schwarz, G. (1978). Estimating the dimension of a model. \emph{The Annals of
+Statistics}, 6(2):461--464.
+
+\bibitem[Simon et~al.(2011)]{simon2011}
+Simon, R.~M., Subramanian, J., Li, M.-C. and Menezes, S. (2011). Using
+cross-validation to evaluate predictive accuracy of survival risk classifiers
+based on high-dimensional data. \emph{Briefings in Bioinformatics},
+12(3):203--214.
+
+\bibitem[Stone(1974)]{stone1974}
+Stone, M. (1974). Cross-validatory choice and assessment of statistical
+predictions. \emph{Journal of the Royal Statistical Society, Series B},
+36(2):111--147.
+
+\bibitem[Tang et~al.(2017a)]{tang2017genetics}
+Tang, Z., Shen, Y., Zhang, X. and Yi, N. (2017). The spike-and-slab lasso
+generalized linear models for prediction and associated genes.
+\emph{Genetics}, 205(1):77--88.
+
+\bibitem[Tang et~al.(2017b)]{tang2017bioinf}
+Tang, Z., Shen, Y., Zhang, X. and Yi, N. (2017). The spike-and-slab lasso Cox
+model for survival prediction and associated genes. \emph{Bioinformatics},
+33(18):2799--2807.
+
+\bibitem[Therneau(2024)]{therneau2024concordance}
+Therneau, T.~M. (2024). Concordance. Vignette for the R package
+\texttt{survival}.
+
+\bibitem[Tibshirani(1996)]{tibshirani1996}
+Tibshirani, R. (1996). Regression shrinkage and selection via the lasso.
+\emph{Journal of the Royal Statistical Society, Series B}, 58(1):267--288.
+
+\bibitem[Uno et~al.(2011)]{uno2011}
+Uno, H., Cai, T., Pencina, M.~J., D'Agostino, R.~B. and Wei, L.~J. (2011). On
+the C-statistics for evaluating overall adequacy of risk prediction procedures
+with censored survival data. \emph{Statistics in Medicine}, 30(10):1105--1117.
+
+\bibitem[Wolbers et~al.(2009)]{wolbers2009}
+Wolbers, M., Koller, M.~T., Witteman, J.~C.~M. and Steyerberg, E.~W. (2009).
+Prognostic models with competing risks: methods and application to coronary
+risk prediction. \emph{Epidemiology}, 20(4):555--561.
+
+\bibitem[Wolbers et~al.(2014)]{wolbers2014}
+Wolbers, M., Blanche, P., Koller, M.~T., Witteman, J.~C.~M. and Gerds, T.~A.
+(2014). Concordance for prognostic models with competing risks.
+\emph{Biostatistics}, 15(3):526--539.
+
+\bibitem[Yi et~al.(2019)]{yi2019bhglm}
+Yi, N., Tang, Z., Zhang, X. and Guo, B. (2019). BhGLM: Bayesian hierarchical
+GLMs and survival models, with applications to genomics and epidemiology.
+\emph{Bioinformatics}, 35(8):1419--1421.
+
+\end{thebibliography}
+
+\end{document}
