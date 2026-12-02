@@ -1,0 +1,316 @@
+---
+title: "Tuning strategies for bhCRR"
+format:
+  html:
+    toc: true
+    embed-resources: true
+params:
+  # data (universal)
+  p: 1000
+  data_seed: 20261201
+  test_seed: 20261202
+  # cross-validation only
+  fold_seed: 20261203
+  cv_seed: 20261204
+  # execution (universal)
+  workers: 0        # 0 = detectCores() - 2; each method caps this further
+  refit: false      # TRUE ignores the cache in analyses/Tuning/cache/
+editor: visual
+---
+
+```{r}
+#| label: setup
+#| include: false
+.find_root <- function(p = getwd()) {
+  repeat {
+    d <- file.path(p, "DESCRIPTION")
+    if (file.exists(d) && any(grepl("^Package:\\s*bhCRR", readLines(d, warn = FALSE))))
+      return(p)
+    if (identical(dirname(p), p)) stop("bhCRR repo root not found above ", getwd())
+    p <- dirname(p)
+  }
+}
+knitr::opts_knit$set(root.dir = .find_root())
+knitr::opts_chunk$set(message = FALSE, fig.width = 9, fig.height = 3.5)
+```
+
+# Setup
+
+```{r}
+#| label: load
+devtools::load_all(".")
+
+# sim/R modules (scenario_from_file, sim_data, ...). load_sim() sees that
+# bhCRR is already attached and does not reload it.
+source(file.path("sim", "R", "load.r"))
+load_sim()
+
+library(tidyverse)
+theme_set(theme_minimal(base_size = 11) +
+          theme(panel.grid.minor = element_blank()))
+```
+
+## Test data
+
+Training and test sets are both drawn from `sim/scenarios/independence.02.R` (n = 500, 30 actives, every predictor independent, about one third each censored, cause 1 and cause 2). The true coefficients are built without the RNG, so the two sets share the same truth and differ only by their seeds.
+
+```{r}
+#| label: data
+scenario <- scenario_from_file("sim/scenarios/independence.02.R")
+
+set.seed(params$data_seed)
+dat <- sim_data(scenario, params$p)
+x <- dat$x
+y <- dat$y
+truth <- which(dat$beta1 != 0)
+
+set.seed(params$test_seed)
+test <- sim_data(scenario, params$p)
+stopifnot(identical(dat$beta1, test$beta1))
+
+tibble(set    = c("train", "test"),
+       n      = c(nrow(x), nrow(test$x)),
+       p      = ncol(x),
+       actives = length(truth),
+       censored = c(mean(y[, 2] == 0), mean(test$y[, 2] == 0)),
+       cause1   = c(mean(y[, 2] == 1), mean(test$y[, 2] == 1)),
+       cause2   = c(mean(y[, 2] == 2), mean(test$y[, 2] == 2))) |>
+  knitr::kable(digits = 3)
+```
+
+## Universal settings
+
+Everything in this chunk is shared by every tuning method (cross-validation, out-of-bag, ...) and every strategy within a method. Settings that belong to one method live in that method's own Settings section.
+
+**Grid.** Eight `s0` values crossed with two `s1` values, 16 pairs. The `s0` range runs from just below where `theta_strategy` saw the fit collapse to the null model (about 0.02) up to 0.08, so every strategy has to deal with both the collapse edge and the dense end. Two `s1` values keep the second dimension in play without tripling the cost.
+
+The table shows each pair's pure-spike lasso penalty $1/(n s_0)$ and the `s0` cap from `s0_upper_range()`, the largest `s0` for which the zero-gap threshold is defined ($\lambda_0 - \lambda_1 \ge 2\sqrt{n}$). Both depend on the number of rows a fit sees, so the table here uses the full training n, and each method's Settings section reprints it at that method's own effective n with `grid_table()`.
+
+**Fit arguments.** Passed unchanged to every `fit_ssl_psdh()` call, inside tuning and in the final refit.
+
+**Horizon.** $\tau = (u_{min} + u_{max})/2$, the scenario-fixed value `sim/R/fit.r` uses, for every time-dependent measure.
+
+**Workers.** `max_workers` is the core budget. Each method caps it at its own number of independent tasks.
+
+```{r}
+#| label: universal
+s0_seq <- c(0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.06, 0.08)
+s1_seq <- c(0.5, 1)
+
+fit_args_univ <- list(
+  maxit            = 50L,
+  epsilon          = 1e-4,
+  theta_update     = "expected_clamp",
+  initial_sparsity = 0.5
+)
+
+tau <- (scenario$u_min + scenario$u_max) / 2
+
+max_workers <- if (params$workers > 0) as.integer(params$workers) else
+  as.integer(max(1L, parallel::detectCores() - 2L))
+
+grid_table <- function(n_fit) {
+  .cv_grid(s0_seq, s1_seq) |>
+    mutate(n_fit         = n_fit,
+           spike_penalty = 1 / (n_fit * s0),
+           s0_cap        = s0_upper_range(n_fit, s1),
+           below_cap     = s0 < s0_cap)
+}
+grid_table(nrow(x)) |> knitr::kable(digits = 4)
+
+# Anything universal that changes what a cached result means. Each method
+# extends this with its own settings (method_key), and each strategy adds its
+# control object on top.
+design_key <- list(scenario = scenario$name, p = params$p,
+                   data_seed = params$data_seed, test_seed = params$test_seed,
+                   s0_seq = s0_seq, s1_seq = s1_seq,
+                   fit_args = fit_args_univ, tau = tau)
+```
+
+## Universal helpers
+
+Every strategy, whatever its method, stores the same three things in `strategies`: the raw tuning object, a one-row `summary` of the tuning run, and a one-row `eval` of the selected pair. The comparison section binds these rows across strategies. Summary columns that a method does not produce come out as `NA`.
+
+-   `run_or_load()` caches a tuning result, keyed on whatever key the caller passes, so re-rendering does not refit strategies that have not changed.
+-   `evaluate_pair()` refits on the full training set at a chosen pair and computes every model-quality measure. Add new measures here so every strategy gets them.
+-   `plot_grid_scores()` draws any per-pair score over the grid.
+
+```{r}
+#| label: helpers
+cache_dir <- file.path("analyses", "Tuning", "cache", "Tuning_Strategies")
+dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+
+run_or_load <- function(name, key, expr) {
+  path <- file.path(cache_dir, paste0(name, ".rds"))
+  if (!isTRUE(params$refit) && file.exists(path)) {
+    old <- readRDS(path)
+    if (identical(old$key, key)) return(old$value)
+    message(name, ": cached result is from different settings; refitting.")
+  }
+  value <- expr                       # lazy: evaluated only here
+  saveRDS(list(key = key, value = value), path)
+  value
+}
+
+evaluate_pair <- function(strategy, s0, s1, init_method, init_args = list(),
+                          fit_args = fit_args_univ) {
+  secs <- system.time(
+    fit <- do.call(fit_ssl_psdh,
+                   c(list(x = x, y = y, ss = c(s0, s1),
+                          init_method = init_method, init_args = init_args),
+                     fit_args))
+  )[["elapsed"]]
+  sel <- which(fit$coefficients$Estimate != 0)
+  tibble(
+    strategy      = strategy,
+    s0            = s0,
+    s1            = s1,
+    final_fit_sec = secs,
+    final_conv    = fit$conv,
+    n_selected    = length(sel),
+    tp            = sum(sel %in% truth),
+    fp            = sum(!sel %in% truth),
+    fn            = sum(!truth %in% sel),
+    test_c        = wolbers_c(test$y,
+                              predict(fit, newx = test$x, prediction_time = tau),
+                              tau)
+  )
+}
+
+# scores: data frame with columns s0, s1, score
+plot_grid_scores <- function(scores, best_s0, best_s1, title, fill_label) {
+  scores |>
+    mutate(best = s0 == best_s0 & s1 == best_s1) |>
+    ggplot(aes(factor(s0), factor(s1), fill = score)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = sprintf("%.3f", score),
+                  fontface = ifelse(best, "bold", "plain")), size = 3.2) +
+    scale_fill_viridis_c(na.value = "grey85") +
+    labs(x = "s0 (spike scale)", y = "s1 (slab scale)",
+         fill = fill_label, title = title)
+}
+
+strategies <- list()
+```
+
+# Cross Validation
+
+## Settings
+
+**Folds.** 10 folds by 2 repetitions, stratified on cause 1, matching the `sim/R/fit.r` default. They are generated once and passed to every `bhcrr_cv()` call, so CV strategies differ only in their control objects.
+
+**Workers.** Under `warm_start = TRUE`, `bhcrr_cv()` has one task per (repetition, fold) chain, so CV never uses more than `nfolds * ncv` workers.
+
+**Effective n.** Each fold fit sees `n_train_cv` rows, so the grid table is reprinted at that n.
+
+```{r}
+#| label: cv-settings
+nfolds <- 10L
+ncv    <- 2L
+
+set.seed(params$fold_seed)
+folds <- bhcrr_make_folds(y, bhcrr_cv_control(nfolds = nfolds, ncv = ncv,
+                                              strata = "cause1"))
+
+n_chains_cv  <- nfolds * ncv
+n_workers_cv <- min(max_workers, n_chains_cv)
+
+n_train_cv <- floor(nrow(x) * (nfolds - 1) / nfolds)
+grid_table(n_train_cv) |> knitr::kable(digits = 4)
+
+cv_key <- c(design_key,
+            list(fold_seed = params$fold_seed, cv_seed = params$cv_seed,
+                 foldid = folds$foldid))
+```
+
+## CV helpers
+
+`summarise_cv()` turns a `bhcrr_cv` object into the summary row. `evaluate_cv()` hands the selected pair and the strategy's own initialization to `evaluate_pair()`.
+
+```{r}
+#| label: cv-helpers
+summarise_cv <- function(cv, strategy) {
+  maxit <- cv$control$fit_args$maxit %||% 50L
+  it    <- cv$iterations
+  cvg   <- cv$convergence
+  tibble(
+    strategy        = strategy,
+    method          = "cv",
+    elapsed_sec     = unname(cv$timing$elapsed["elapsed"]),
+    workers         = cv$timing$workers,
+    dispatch        = cv$timing$dispatch,
+    n_fits          = length(it),
+    n_failed        = sum(cv$tuning$n_failed_folds),
+    n_not_converged = sum(cv$tuning$n_not_converged),
+    n_hit_maxit     = sum(it >= maxit, na.rm = TRUE),
+    n_inner_stall   = sum(cvg == FALSE & it < maxit, na.rm = TRUE),
+    median_em_iter  = median(it, na.rm = TRUE),
+    best_s0         = cv$best$s0,
+    best_s1         = cv$best$s1,
+    best_score      = cv$best$score_mean
+  )
+}
+
+evaluate_cv <- function(cv, strategy) {
+  evaluate_pair(strategy, cv$best$s0, cv$best$s1,
+                init_method = cv$control$init_method,
+                init_args   = cv$control$init_args,
+                fit_args    = cv$control$fit_args)
+}
+
+plot_cv <- function(cv, title) {
+  plot_grid_scores(cv$tuning |> transmute(s0, s1, score = score_mean),
+                   cv$best$s0, cv$best$s1, title, "CV Wolbers C")
+}
+```
+
+## Parallel, zero init
+
+Each fold chain starts from $\beta = 0$ (`init_method = "zero"`), so initialization costs nothing. The 20 (repetition, fold) chains are forked across workers with `parallel = TRUE`. `warm_start` stays `TRUE`, so within a chain each pair still starts from the previous pair's solution. Only the first pair of each `s1` group actually starts from zero, unless an earlier pair collapsed to the null model, in which case the next pair also starts from zero.
+
+::: callout-note
+Forking can hang inside Positron and RStudio. If this chunk stalls, interrupt it and render the file with `quarto render analyses/Tuning/Tuning_Strategies.qmd`, where forking is reliable.
+:::
+
+```{r}
+#| label: s1-fit
+ctrl_s1 <- bhcrr_cv_control(
+  nfolds      = nfolds,
+  ncv         = ncv,
+  init_method = "zero",
+  warm_start  = TRUE,
+  fit_args    = fit_args_univ,
+  parallel    = TRUE,
+  workers     = n_workers_cv,
+  seed        = params$cv_seed,
+  eval_time   = tau
+)
+
+cv_s1 <- run_or_load(
+  "s1_parallel_zero",
+  key  = c(cv_key, list(control = ctrl_s1)),
+  expr = bhcrr_cv(x, y, s0_seq, s1_seq, control = ctrl_s1, folds = folds)
+)
+cv_s1
+```
+
+```{r}
+#| label: s1-results
+strategies$parallel_zero <- list(
+  tuning  = cv_s1,
+  summary = summarise_cv(cv_s1, "parallel_zero"),
+  eval    = evaluate_cv(cv_s1, "parallel_zero")
+)
+
+strategies$parallel_zero$summary |> knitr::kable(digits = 3)
+strategies$parallel_zero$eval    |> knitr::kable(digits = 3)
+plot_cv(cv_s1, "CV: parallel, zero init")
+```
+
+# Comparison
+
+```{r}
+#| label: comparison
+bind_rows(lapply(strategies, `[[`, "summary")) |> knitr::kable(digits = 3)
+bind_rows(lapply(strategies, `[[`, "eval"))    |> knitr::kable(digits = 3)
+```

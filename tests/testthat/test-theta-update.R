@@ -207,3 +207,7 @@ test_that("expected_clamp fit: theta_path stays >= 0.001 and theta follows clamp
 test_that("default initial_sparsity is 0.5", {
   expect_equal(formals(fit_ssl_psdh)$initial_sparsity, 0.5)
 })
+
+test_that("default theta_update is expected_clamp", {
+  expect_equal(eval(formals(fit_ssl_psdh)$theta_update)[1], "expected_clamp")
+})

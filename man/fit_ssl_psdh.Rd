@@ -11,7 +11,7 @@ fit_ssl_psdh(
   initial_sparsity = 0.5,
   theta_a = 1,
   theta_b = ncol(x),
-  theta_update = c("count", "expected", "expected_clamp"),
+  theta_update = c("expected_clamp", "count", "expected"),
   theta_floor = 0.001,
   maxit = 50,
   epsilon = 1e-04,
@@ -36,7 +36,7 @@ and slab (\code{s1}) scale parameters of the Laplace prior.
 Must satisfy \code{s1 > s0 > 0}. Default \code{c(0.04, 0.5)}.}
 
 \item{initial_sparsity}{Numeric in \code{(0, 1)}. The initial mixing
-probability \eqn{\theta^{(0)}}, used in the first E-step under both
+probability \eqn{\theta^{(0)}}, used in the first E-step under all
 \code{theta_update} rules. Default \code{0.5}, following Rockova and
 George (2018).}
 
@@ -50,8 +50,8 @@ the paper's non-separable \eqn{Beta(1, p)} calibration, which drives
 noise coefficients. Set \code{theta_b = 1} to recover the flat
 \eqn{Beta(1, 1)} (separable-like) behaviour.}
 
-\item{theta_update}{Character string, one of \code{"count"} (default),
-\code{"expected"}, or \code{"expected_clamp"}. Controls how the global
+\item{theta_update}{Character string, one of \code{"expected_clamp"}
+(default), \code{"count"}, or \code{"expected"}. Controls how the global
 mixture probability \eqn{\theta} is updated after each M-step; the
 updated \eqn{\theta^{(t+1)}} is used as the prior inclusion probability
 in the next E-step. See \code{\link{update_mixture_prob}} for the full
@@ -150,7 +150,7 @@ parameterised by scale pair \code{ss = c(s0, s1)}.
 }
 \examples{
 \dontrun{
-# Built-in CV-LASSO initialization (count-based theta update, default)
+# Built-in CV-LASSO initialization (clamped expected theta update, default)
 fit <- fit_ssl_psdh(x, y, ss = c(0.04, 0.5), init_method = "LASSO_cv")
 fit$coefficients
 
