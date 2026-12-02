@@ -102,9 +102,11 @@ cpp_cv_cindex <- function(x_test_, coef_, time_test_, status_test_, tuning, eval
 #'   \code{"censor"} or \code{"keep"}; \code{weights} is \code{"none"},
 #'   \code{"wolbers"} or \code{"uno"}; \code{truncate} is \code{"yes"}
 #'   or \code{"no"}.
-#' @param time_ties Either \code{"survival"} (default, implementing the
-#'   \code{survival::concordance} rules) or \code{"strict"} (drops the
-#'   tie terms of \eqn{A_{ij}} to reproduce \code{wolbers_c()}).
+#' @param time_ties Character vector of length L, parallel to the other
+#'   metric vectors; each entry is \code{"survival"} (implementing the
+#'   \code{survival::concordance} tie rules) or \code{"strict"} (drops
+#'   the tie terms of \eqn{A_{ij}} to reproduce \code{wolbers_c()}).
+#'   Ignored for \code{"brier"} and \code{"ibs"} entries.
 #' @return Numeric matrix with \code{J} rows and \code{L} columns, with
 #'   column names \code{metric_names}; entries are \code{NA} where the
 #'   metric is undefined (zero denominator for a C-index, or an empty

@@ -53,7 +53,7 @@ BEGIN_RCPP
 END_RCPP
 }
 // cpp_tune_scores
-Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time, const Rcpp::IntegerVector& status, const Rcpp::NumericMatrix& lp, const Rcpp::NumericVector& cumhaz, const Rcpp::IntegerVector& row_model, const Rcpp::NumericVector& eval_times, const Rcpp::NumericVector& G_times, const Rcpp::NumericVector& G_values, double gate, double eps_keep, const Rcpp::CharacterVector& metric_names, const Rcpp::CharacterVector& metric_type, const Rcpp::CharacterVector& competing, const Rcpp::CharacterVector& weights, const Rcpp::CharacterVector& truncate, const std::string& time_ties);
+Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time, const Rcpp::IntegerVector& status, const Rcpp::NumericMatrix& lp, const Rcpp::NumericVector& cumhaz, const Rcpp::IntegerVector& row_model, const Rcpp::NumericVector& eval_times, const Rcpp::NumericVector& G_times, const Rcpp::NumericVector& G_values, double gate, double eps_keep, const Rcpp::CharacterVector& metric_names, const Rcpp::CharacterVector& metric_type, const Rcpp::CharacterVector& competing, const Rcpp::CharacterVector& weights, const Rcpp::CharacterVector& truncate, const Rcpp::CharacterVector& time_ties);
 RcppExport SEXP _bhCRR_cpp_tune_scores(SEXP timeSEXP, SEXP statusSEXP, SEXP lpSEXP, SEXP cumhazSEXP, SEXP row_modelSEXP, SEXP eval_timesSEXP, SEXP G_timesSEXP, SEXP G_valuesSEXP, SEXP gateSEXP, SEXP eps_keepSEXP, SEXP metric_namesSEXP, SEXP metric_typeSEXP, SEXP competingSEXP, SEXP weightsSEXP, SEXP truncateSEXP, SEXP time_tiesSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
@@ -73,7 +73,7 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< const Rcpp::CharacterVector& >::type competing(competingSEXP);
     Rcpp::traits::input_parameter< const Rcpp::CharacterVector& >::type weights(weightsSEXP);
     Rcpp::traits::input_parameter< const Rcpp::CharacterVector& >::type truncate(truncateSEXP);
-    Rcpp::traits::input_parameter< const std::string& >::type time_ties(time_tiesSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::CharacterVector& >::type time_ties(time_tiesSEXP);
     rcpp_result_gen = Rcpp::wrap(cpp_tune_scores(time, status, lp, cumhaz, row_model, eval_times, G_times, G_values, gate, eps_keep, metric_names, metric_type, competing, weights, truncate, time_ties));
     return rcpp_result_gen;
 END_RCPP

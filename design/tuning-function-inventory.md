@@ -5,7 +5,7 @@ with its purpose and status. Update this file in the same commit as any change
 to a function listed here.
 
 Architecture: `design/tuning-architecture.md`.
-Last updated: 2026-12-02 (C++ scoring kernel landed).
+Last updated: 2026-12-02 (gate rule applies to every factor; kernel tested for J > 1).
 
 Status key
 
@@ -139,3 +139,4 @@ Status key
 - 2026-12-02: initial inventory of the pre-rewrite stack; planned functions listed.
 - 2026-12-02: design revised (Harrell classic, survival::concordance ties, fresh C++ in src/tune_scores.cpp, IPCW stabilization and ESS, horizon strategies and scope, collapse = not null and at most one PIP > 0.5, flexible select_policy). Planned list updated; src/cv_fastcrrp.cpp helpers marked legacy, not reused.
 - 2026-12-02: C++ scoring kernel implemented in `src/tune_scores.cpp` (`pair_cindex`, `ipcw_brier`, `cpp_tune_scores`, G lookups, `row_cif`). Moved from section 8 "Planned" to section 4 "Prediction and scoring" with status `current`; tests in `tests/testthat/test-tune-scores-cpp.R` and slow R references in `tests/testthat/helper-tune-scores-ref.R`.
+- 2026-12-02: `pair_weight()` (C++ and R reference) now gates on ANY factor, not just `G(T_i-)`: the Wolbers type-A weight is bounded by `gate^-2` even when a censoring time ties with `T_i`. Kernel `time_ties` becomes a parallel per-metric vector so a single call can score "wolbers" under both tie conventions; `.call_kernel` recycles a scalar to length L for back-compat. Added a tie-case regression test and J > 1 batching tests (all metrics in one call, gate binding and not).

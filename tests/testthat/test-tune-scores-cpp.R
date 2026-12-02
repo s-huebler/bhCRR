@@ -10,6 +10,10 @@
                          eps_keep = .Machine$double.eps,
                          metrics,
                          time_ties = "survival") {
+  # time_ties is per-metric in the kernel; recycle a scalar to length L
+  # so existing callers that pass a single string keep working.
+  L  <- length(metrics$name)
+  tt <- rep(time_ties, length.out = L)
   cpp_tune_scores(
     time        = as.numeric(time),
     status      = as.integer(status),
@@ -26,7 +30,7 @@
     competing    = metrics$competing,
     weights      = metrics$weights,
     truncate     = metrics$truncate,
-    time_ties    = time_ties
+    time_ties    = tt
   )
 }
 
@@ -434,3 +438,232 @@ test_that("cpp_tune_scores rejects malformed inputs with clear messages", {
     "G_values"
   )
 })
+
+# ---- Gate rule when a censoring time ties with a cause-1 event -------------
+#
+# Hand-built n = 5 dataset where subject 4 is censored at the same time T = 2
+# as subject 3's cause-1 event. This drops G at T_i = 2 strictly below
+# G(T_i-), creating a Wolbers type-A pair whose factor G(T_i) is below a
+# well-chosen gate while G(T_i-) is above it. The old "gate on G(T_i-) only"
+# rule would keep this pair at weight 1 / (G(T_i-) * G(T_i)) > gate^-2; the
+# new "gate any factor" rule collapses it to eps_keep, so the kept weights
+# never exceed gate^-2.
+#
+#   i | T_i | D_i | G(T_i-) | G(T_i) | notes
+#   --+-----+-----+---------+--------+----------------------------------
+#   1 | 0.5 |  1  |   1.00  |  1.00  | earliest event, before any censor
+#   2 | 1.0 |  0  |   1.00  |  0.75  | first censor
+#   3 | 2.0 |  1  |   0.75  |  0.50  | **critical index case (tied with j=4)**
+#   4 | 2.0 |  0  |   0.75  |  0.50  | censor tied with event
+#   5 | 3.0 |  1  |   0.50  |  0.50  | last event; G(T_i-) = 0.5
+#
+# With gate = 0.7, Wolbers (keep, survival ties, truncate = yes, tau = 3):
+#   i = 1 pairs (vs j = 2, 3, 4, 5): factors (1, 1), never gated,
+#       weight = 1 each.
+#   i = 3 pairs (vs j = 4 and j = 5): factors (0.75, 0.5). G(T_i) = 0.5 < 0.7
+#       triggers the new gate -> weight = eps_keep each.
+#   i = 5: no j has T_j > T_5 and no competing event, so no comparable pair.
+# Risks are chosen so the i = 1 index is discordant on 3 of 4 pairs and the
+# i = 3 index is concordant on both of its pairs, so the two gate rules give
+# different C-indices.
+test_that("new gate rule collapses the tied-time Wolbers pair weight to eps_keep", {
+  time    <- c(0.5, 1.0, 2.0, 2.0, 3.0)
+  status  <- c(1L, 0L, 1L, 0L, 1L)
+  risk    <- c(0.3, 0.1, 0.6, 0.4, 0.5)
+  n       <- length(time)
+  horizon <- 3
+  gate    <- 0.7
+  eps_keep <- .Machine$double.eps
+
+  gg <- ref_G(time, status)
+  # Guard the fixture's assumptions before we test the gate rule.
+  expect_equal(gg$G_times,  c(0.5, 1.0, 2.0, 3.0))
+  expect_equal(gg$G_values, c(1, 0.75, 0.5, 0.5))
+  stopifnot(ref_G_at_minus(gg$G_times, gg$G_values, 2.0) == 0.75,
+            ref_G_at(gg$G_times, gg$G_values, 2.0) == 0.5,
+            ref_G_at(gg$G_times, gg$G_values, 2.0) < gate,
+            ref_G_at_minus(gg$G_times, gg$G_values, 2.0) >= gate)
+
+  # ref_cindex with detail so we can inspect each comparable pair.
+  detail <- ref_cindex(time, status, risk, horizon,
+                       competing = "keep", weights = "wolbers",
+                       truncate = "yes", time_ties = "survival",
+                       G_times = gg$G_times, G_values = gg$G_values,
+                       gate = gate, eps_keep = eps_keep,
+                       .return_detail = TRUE)
+
+  # Hand-computed comparable (i, j, weight, q) list for the new gate rule.
+  hand <- data.frame(
+    i    = c(1L, 1L, 1L, 1L, 3L, 3L),
+    j    = c(2L, 3L, 4L, 5L, 4L, 5L),
+    is_A = rep(TRUE, 6),
+    is_B = rep(FALSE, 6),
+    w    = c(1, 1, 1, 1, eps_keep, eps_keep),
+    q    = c(1, 0, 0, 0, 1, 1)
+  )
+  expect_equal(detail$pairs, hand, tolerance = 0)
+
+  # Hand-computed C under the new rule: numerator ~ 1, denominator ~ 4.
+  C_hand <- (1 + 2 * eps_keep) / (4 + 2 * eps_keep)
+  expect_equal(detail$C, C_hand, tolerance = 1e-14)
+
+  # Kernel should agree with the reference.
+  H_at <- 0.4  # any positive constant; risk below is set directly
+  cumhaz <- array(0, dim = c(1, 1, 1))
+  cumhaz[1, 1, 1] <- H_at
+  # Choose lp so that risk_i = .cif_row(H_at, lp_i) equals the hand risks.
+  # risk = 1 - exp(-H_at * exp(lp))  =>  lp = log(-log(1 - risk) / H_at)
+  lp_vec <- log(-log(1 - risk) / H_at)
+  lp_mat <- matrix(lp_vec, n, 1)
+
+  metrics <- list(name = "wolbers", type = "cindex",
+                  competing = "keep", weights = "wolbers", truncate = "yes")
+  out <- .call_kernel(time, status, lp_mat, cumhaz, rep(0L, n),
+                      eval_times = horizon,
+                      G_times = gg$G_times, G_values = gg$G_values,
+                      gate = gate, eps_keep = eps_keep,
+                      metrics = metrics, time_ties = "survival")
+  expect_equal(unname(out[1, 1]), detail$C, tolerance = 1e-12)
+
+  # Bound: every kept weight is <= gate^-2. Gated terms are eps_keep, well
+  # below the bound; non-gated terms are 1, also below gate^-2 ~ 2.04.
+  expect_true(max(detail$pairs$w) <= 1 / gate^2)
+})
+
+# ---- J > 1 batching: every metric in one kernel call -----------------------
+#
+# Exercise the j = 1..J loop with distinct baselines per pair (j_factor) and
+# per model (m_factor), a random row_model, a different lp column per pair,
+# and one NA in lp to confirm NA propagation into the kernel's risk array.
+# Every metric the kernel supports is requested in a single call and each
+# column j of the result is compared to the slow R reference on
+# risk_eval[, , j] / risk_horizon[, j].
+.j_gt_1_metrics <- function() {
+  list(
+    name      = c("harrell",  "wolbers_s", "wolbers_strict", "uno",   "brier",  "ibs"),
+    type      = c("cindex",   "cindex",    "cindex",         "cindex","brier",  "ibs"),
+    competing = c("censor",   "keep",      "keep",           "keep",  "censor", "censor"),
+    weights   = c("none",     "wolbers",   "wolbers",        "uno",   "none",   "none"),
+    truncate  = c("no",       "yes",       "yes",            "yes",   "no",     "no"),
+    time_ties = c("survival", "survival",  "strict",         "survival","survival","survival")
+  )
+}
+
+.j_gt_1_setup <- function(seed) {
+  d <- make_tune_test_data(n = 40, p = 4, seed = seed)
+  n <- length(d$time)
+  J <- 3L; K <- 4L; M <- 2L
+  set.seed(seed + 1)
+  # A different perturbation of d$lp per pair, so the three columns rank
+  # subjects differently.
+  lp_mat <- matrix(0, n, J)
+  for (j in seq_len(J)) {
+    lp_mat[, j] <- round(d$lp + rnorm(n, sd = 0.3), 2)
+  }
+  # One NA in lp for one (row, pair) to exercise NA propagation.
+  lp_mat[5, 2] <- NA_real_
+  row_model <- sample.int(M, n, replace = TRUE) - 1L
+  horizon   <- stats::quantile(d$time[d$status == 1], 0.5,
+                               type = 7, names = FALSE)
+  eval_times <- seq(horizon / K, horizon, length.out = K)
+  m_factor <- c(0.5, 1.0)
+  j_factor <- c(1.0, 1.4, 0.7)
+  k_haz    <- 0.3 * eval_times
+  ref <- build_lp_cumhaz(lp_mat, eval_times,
+                         m_factor = m_factor, j_factor = j_factor,
+                         row_model = row_model, k_haz = k_haz)
+  list(d = d, n = n, J = J, K = K, M = M, horizon = horizon,
+       eval_times = eval_times, row_model = row_model,
+       lp_mat = lp_mat, ref = ref)
+}
+
+.j_gt_1_check <- function(s, gate, label) {
+  metrics <- .j_gt_1_metrics()
+  L <- length(metrics$name)
+  gg <- ref_G(s$d$time, s$d$status)
+  out <- cpp_tune_scores(
+    time = as.numeric(s$d$time), status = as.integer(s$d$status),
+    lp = s$lp_mat, cumhaz = s$ref$cumhaz,
+    row_model = as.integer(s$row_model),
+    eval_times = as.numeric(s$eval_times),
+    G_times = gg$G_times, G_values = gg$G_values,
+    gate = gate, eps_keep = .Machine$double.eps,
+    metric_names = metrics$name,  metric_type = metrics$type,
+    competing    = metrics$competing, weights    = metrics$weights,
+    truncate     = metrics$truncate,  time_ties  = metrics$time_ties
+  )
+  expect_equal(colnames(out), metrics$name,
+               info = sprintf("colnames @ %s", label))
+  expect_equal(dim(out), c(s$J, L),
+               info = sprintf("dim @ %s", label))
+
+  for (j in seq_len(s$J)) {
+    risk_h <- s$ref$risk_horizon[, j]
+    risk_e <- s$ref$risk_eval[, , j]
+
+    expect_equal(unname(out[j, "harrell"]),
+                 ref_cindex(s$d$time, s$d$status, risk_h, s$horizon,
+                            competing = "censor", weights = "none",
+                            truncate = "no", time_ties = "survival",
+                            G_times = gg$G_times, G_values = gg$G_values,
+                            gate = gate),
+                 tolerance = 1e-12,
+                 info = sprintf("harrell[j=%d] @ %s", j, label))
+
+    expect_equal(unname(out[j, "wolbers_s"]),
+                 ref_cindex(s$d$time, s$d$status, risk_h, s$horizon,
+                            competing = "keep", weights = "wolbers",
+                            truncate = "yes", time_ties = "survival",
+                            G_times = gg$G_times, G_values = gg$G_values,
+                            gate = gate),
+                 tolerance = 1e-12,
+                 info = sprintf("wolbers_s[j=%d] @ %s", j, label))
+
+    expect_equal(unname(out[j, "wolbers_strict"]),
+                 ref_cindex(s$d$time, s$d$status, risk_h, s$horizon,
+                            competing = "keep", weights = "wolbers",
+                            truncate = "yes", time_ties = "strict",
+                            G_times = gg$G_times, G_values = gg$G_values,
+                            gate = gate),
+                 tolerance = 1e-12,
+                 info = sprintf("wolbers_strict[j=%d] @ %s", j, label))
+
+    expect_equal(unname(out[j, "uno"]),
+                 ref_cindex(s$d$time, s$d$status, risk_h, s$horizon,
+                            competing = "keep", weights = "uno",
+                            truncate = "yes", time_ties = "survival",
+                            G_times = gg$G_times, G_values = gg$G_values,
+                            gate = gate),
+                 tolerance = 1e-12,
+                 info = sprintf("uno[j=%d] @ %s", j, label))
+
+    expect_equal(unname(out[j, "brier"]),
+                 ref_brier(s$d$time, s$d$status, risk_h, s$horizon,
+                           G_times = gg$G_times, G_values = gg$G_values,
+                           gate = gate),
+                 tolerance = 1e-12,
+                 info = sprintf("brier[j=%d] @ %s", j, label))
+
+    expect_equal(unname(out[j, "ibs"]),
+                 ref_ibs(s$d$time, s$d$status, risk_e, s$eval_times,
+                         G_times = gg$G_times, G_values = gg$G_values,
+                         gate = gate),
+                 tolerance = 1e-12,
+                 info = sprintf("ibs[j=%d] @ %s", j, label))
+  }
+}
+
+test_that("every metric matches the R reference per j for J > 1 (no gate)", {
+  s <- .j_gt_1_setup(seed = 101)
+  .j_gt_1_check(s, gate = 0, label = "gate=0")
+})
+
+test_that("every metric matches the R reference per j for J > 1 (binding gate)", {
+  s <- .j_gt_1_setup(seed = 101)
+  gg <- ref_G(s$d$time, s$d$status)
+  # Choose a gate that binds for some but not all rows: just below the
+  # median of G_values ensures some G factors fall below it.
+  gate <- stats::quantile(gg$G_values[gg$G_values > 0], 0.5, names = FALSE)
+  .j_gt_1_check(s, gate = gate, label = sprintf("gate=%.3f", gate))
+})
+

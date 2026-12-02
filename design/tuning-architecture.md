@@ -1,7 +1,7 @@
 # bhCRR tuning rewrite: architecture
 
 Status: draft, revised 2026-12-02 (decisions 1 to 3 closed; Uno-vignette
-review folded in). Branch: `tune_rewrite` (off `october_updates`).
+review folded in; gate applies to every weight factor). Branch: `tune_rewrite` (off `october_updates`).
 This file is the source of truth for the Claude Code prompts that build the new
 tuning stack. Companion file: `design/tuning-function-inventory.md`.
 
@@ -201,11 +201,17 @@ ipcw_control(
   G values) plus the resolved gate and the ESS. It is computed once per
   evaluation set and passed into the C++ kernels, which never estimate G
   themselves.
-- **Gate.** With gate g, any weight factor 1/G(s) with G(s) < g is replaced
-  so the weight becomes `eps_keep`: the term stays in with negligible weight
-  rather than being dropped. For pair weights the gate is applied on the index
-  case's factor G(T_i-); for the Brier weights it is applied to each row's
-  factor (G(T_i-) for events, G(t) for rows still at risk).
+- **Factor.** A factor of a weight is a value of G whose reciprocal enters
+  it. Pair weights have two: G(T_i-) and G(T_i) for a Wolbers type-A pair;
+  G(T_i-) and G(T_j-) for a type-B pair; G(T_i-) twice for an Uno type-A pair.
+  The Brier weight has one: G(T_i-) for a row with an event by t, G(t) for a
+  row still at risk.
+- **Gate.** With gate g > 0, a weight becomes `eps_keep` when ANY of its
+  factors is below g: the term stays in with negligible weight rather than
+  being dropped. Without a gate, a zero factor gives weight 0 and the term is
+  skipped. Every weight not replaced is then at most g^-2 (pairs) or g^-1
+  (Brier) on any data. Gating only the index case's G(T_i-) would not give
+  this bound: a censoring time tied with T_i can make G(T_i) < g <= G(T_i-).
 - **ESS.** Over cause-1 events, w_i = G(T_i-)^-2 restricted to
   G(T_i-) >= g; ESS(g) = (sum w)^2 / sum w^2 (Kish). Target =
   max(ess_min, ceiling(ess_frac * d1)). `ess_gate()` picks the smallest g

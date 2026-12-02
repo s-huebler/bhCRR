@@ -288,11 +288,35 @@ function, the resolved gate and the ESS (below). The legacy C++ helper
 \citep{schemper1996}; its use for IPC weights \citep{gerds2006}.}
 
 \subsection{Weight gating (\fn{ipcw\_control(stabilize = g)}) \status{planned}}
-Any weight factor $1/\Ghat(v)$ with $\Ghat(v)<g$ makes the weight
-$\varepsilon_{\mathrm{keep}}$ (default machine precision): the term is kept
-with negligible weight instead of being dropped. For pair weights the gate is
-applied to the index case's factor $\Ghat(T_i^-)$; for Brier weights to each
-row's factor. Gated weights are bounded by $g^{-2}$ (pairs) or $g^{-1}$ (Brier).
+\begin{definition}[Weight factor]\label{def:factor}
+A \emph{factor} of an IPC weight is a value of $\Ghat$ whose reciprocal enters
+that weight. The pair weights in \eqref{eq:pairw} have two factors:
+$\Ghat(T_i^-)$ and $\Ghat(T_i)$ for a Wolbers type-A pair; $\Ghat(T_i^-)$ and
+$\Ghat(T_j^-)$ for a type-B pair under either weighting; and $\Ghat(T_i^-)$
+counted twice for an Uno type-A pair. The Brier weight $\hat W_i(t)$ in
+\eqref{eq:brier} has one factor: $\Ghat(T_i^-)$ for a row with an observed
+event by $t$, and $\Ghat(t)$ for a row still at risk at $t$. Unweighted indices
+have no factors.
+\end{definition}
+
+\noindent\textit{Gate rule.} With gate $g>0$, a weight is replaced by
+$\varepsilon_{\mathrm{keep}}$ (default machine precision) when \emph{any} of
+its factors is below $g$; the term is kept with negligible weight instead of
+being dropped. Otherwise the weight is the product of the reciprocals of its
+factors. Without a gate ($g=0$), a weight with a zero factor is $0$ and the
+term is skipped, as in \fn{wolbers\_c()}. Every weight that is not replaced
+therefore satisfies $W_{ij}\le g^{-2}$ for pairs and $\hat W_i(t)\le g^{-1}$
+for the Brier score, on any data, tied times included.
+
+\begin{remark}
+Gating only the index case's factor $\Ghat(T_i^-)$ would not give this bound.
+A censoring time tied with $T_i$ can make $\Ghat(T_i)<g\le\Ghat(T_i^-)$, and
+the Wolbers type-A weight is then bounded only by $Y(T_i)/g^2$, where $Y(T_i)$
+is the number at risk at $T_i$. ($\Ghat(T_i)>0$ always, because subject $i$
+is at risk at $T_i$ and is not a censoring event.) Type-B pairs have
+$T_j\le T_i$, so $\Ghat(T_j^-)\ge\Ghat(T_i^-)$, and Uno type-A weights use
+$\Ghat(T_i^-)$ twice; neither case can exceed the bound once $\Ghat(T_i^-)\ge g$.
+\end{remark}
 \src{Adapted from the gated Uno weights of the \fn{randomForestSRC} vignette
 \citep{ishwaran2025uno}.}
 

@@ -18,3 +18,15 @@ src/*.o
 src/*.so
 .claude/
 .claude/skills/*-paper/
+
+# LaTeX build files in design/
+design/*.aux
+design/*.log
+design/*.toc
+design/*.out
+design/*.bbl
+design/*.blg
+design/*.fls
+design/*.fdb_latexmk
+design/*.synctex.gz
+design/*.pdf

@@ -73,9 +73,11 @@ length L describing each concordance metric (ignored for
 \code{"wolbers"} or \code{"uno"}; \code{truncate} is \code{"yes"}
 or \code{"no"}.}
 
-\item{time_ties}{Either \code{"survival"} (default, implementing the
-\code{survival::concordance} rules) or \code{"strict"} (drops the
-tie terms of \eqn{A_{ij}} to reproduce \code{wolbers_c()}).}
+\item{time_ties}{Character vector of length L, parallel to the other
+metric vectors; each entry is \code{"survival"} (implementing the
+\code{survival::concordance} tie rules) or \code{"strict"} (drops
+the tie terms of \eqn{A_{ij}} to reproduce \code{wolbers_c()}).
+Ignored for \code{"brier"} and \code{"ibs"} entries.}
 }
 \value{
 Numeric matrix with \code{J} rows and \code{L} columns, with

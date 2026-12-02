@@ -54,10 +54,14 @@ static inline double inv_factor_gated(double factor,
   return 1.0 / factor;
 }
 
-// Pair-weight rule per equation (18). Gate is applied ONLY to the index
-// case's G(T_i-) factor: if gated the entire pair weight becomes
-// eps_keep. Otherwise the two inverse factors multiply, and the pair is
-// skipped when either factor is 0 (matching wolbers_c()).
+// Pair-weight rule per equation (eq:pairw). A pair weight has two
+// factors (as defined in the tex "Weight factor" definition): for
+// wolbers type-A, G(T_i-) and G(T_i); for wolbers type-B and uno
+// type-B, G(T_i-) and G(T_j-); for uno type-A, G(T_i-) twice. With
+// gate > 0, the whole weight is replaced by eps_keep when ANY factor
+// is below gate; this bounds the kept weight by gate^-2 even when a
+// censoring time ties with T_i. Without a gate, a zero factor gives
+// weight 0 and the pair is skipped (matching wolbers_c()).
 static inline double pair_weight(const std::string& weights,
                                  bool is_A,
                                  double G_Ti_minus,
@@ -66,7 +70,6 @@ static inline double pair_weight(const std::string& weights,
                                  double gate,
                                  double eps_keep) {
   if (weights == "none") return 1.0;
-  if (gate > 0.0 && G_Ti_minus < gate) return eps_keep;
   double a = G_Ti_minus;
   double b;
   if (weights == "wolbers") {
@@ -74,6 +77,7 @@ static inline double pair_weight(const std::string& weights,
   } else { // uno
     b = is_A ? G_Ti_minus : G_Tj_minus;
   }
+  if (gate > 0.0 && (a < gate || b < gate)) return eps_keep;
   if (a <= 0.0 || b <= 0.0) return 0.0;
   return 1.0 / (a * b);
 }
@@ -244,9 +248,11 @@ static inline double row_cif(double H0, double lp) {
 //'   \code{"censor"} or \code{"keep"}; \code{weights} is \code{"none"},
 //'   \code{"wolbers"} or \code{"uno"}; \code{truncate} is \code{"yes"}
 //'   or \code{"no"}.
-//' @param time_ties Either \code{"survival"} (default, implementing the
-//'   \code{survival::concordance} rules) or \code{"strict"} (drops the
-//'   tie terms of \eqn{A_{ij}} to reproduce \code{wolbers_c()}).
+//' @param time_ties Character vector of length L, parallel to the other
+//'   metric vectors; each entry is \code{"survival"} (implementing the
+//'   \code{survival::concordance} tie rules) or \code{"strict"} (drops
+//'   the tie terms of \eqn{A_{ij}} to reproduce \code{wolbers_c()}).
+//'   Ignored for \code{"brier"} and \code{"ibs"} entries.
 //' @return Numeric matrix with \code{J} rows and \code{L} columns, with
 //'   column names \code{metric_names}; entries are \code{NA} where the
 //'   metric is undefined (zero denominator for a C-index, or an empty
@@ -268,7 +274,7 @@ Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time,
                                     const Rcpp::CharacterVector& competing,
                                     const Rcpp::CharacterVector& weights,
                                     const Rcpp::CharacterVector& truncate,
-                                    const std::string& time_ties) {
+                                    const Rcpp::CharacterVector& time_ties) {
   const int n = time.size();
   const int J = lp.ncol();
   const int L = metric_names.size();
@@ -336,11 +342,10 @@ Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time,
     Rcpp::stop("eps_keep must be non-negative and finite.");
 
   if (metric_type.size() != L || competing.size() != L ||
-      weights.size() != L || truncate.size() != L)
-    Rcpp::stop("metric_type, competing, weights and truncate must all have length %d (= length(metric_names)).",
+      weights.size() != L || truncate.size() != L ||
+      time_ties.size() != L)
+    Rcpp::stop("metric_type, competing, weights, truncate and time_ties must all have length %d (= length(metric_names)).",
                L);
-  if (time_ties != "survival" && time_ties != "strict")
-    Rcpp::stop("time_ties must be \"survival\" or \"strict\".");
 
   // Validate per-metric strings up front so we fail before the j-loop.
   for (int l = 0; l < L; ++l) {
@@ -352,6 +357,7 @@ Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time,
       const std::string c = Rcpp::as<std::string>(competing[l]);
       const std::string w = Rcpp::as<std::string>(weights[l]);
       const std::string t = Rcpp::as<std::string>(truncate[l]);
+      const std::string tt = Rcpp::as<std::string>(time_ties[l]);
       if (c != "censor" && c != "keep")
         Rcpp::stop("competing[%d] must be \"censor\" or \"keep\".", l + 1);
       if (w != "none" && w != "wolbers" && w != "uno")
@@ -359,6 +365,9 @@ Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time,
                    l + 1);
       if (t != "yes" && t != "no")
         Rcpp::stop("truncate[%d] must be \"yes\" or \"no\".", l + 1);
+      if (tt != "survival" && tt != "strict")
+        Rcpp::stop("time_ties[%d] must be \"survival\" or \"strict\".",
+                   l + 1);
     }
   }
 
@@ -394,10 +403,11 @@ Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time,
         const std::string c = Rcpp::as<std::string>(competing[l]);
         const std::string w = Rcpp::as<std::string>(weights[l]);
         const std::string t = Rcpp::as<std::string>(truncate[l]);
+        const std::string tt = Rcpp::as<std::string>(time_ties[l]);
         out(j, l) = pair_cindex(time, status, risk_horizon,
                                 G_Ti, G_Ti_minus, horizon,
                                 c, w, t == "yes",
-                                time_ties, gate, eps_keep);
+                                tt, gate, eps_keep);
       } else if (mt == "brier") {
         out(j, l) = ipcw_brier(time, status, risk_horizon, horizon,
                                G_times, G_values, G_Ti_minus,
