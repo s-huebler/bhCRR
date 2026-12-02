@@ -5,7 +5,7 @@ with its purpose and status. Update this file in the same commit as any change
 to a function listed here.
 
 Architecture: `design/tuning-architecture.md`.
-Last updated: 2026-12-02 (gate rule applies to every factor; kernel tested for J > 1).
+Last updated: 2026-12-02 (IPCW fit, ESS gate and horizon strategies landed).
 
 Status key
 
@@ -70,6 +70,15 @@ Status key
 | `ipcw_brier()` | src/tune_scores.cpp | C++ | static | current | IPCW cause-1 Brier at a single time (eq. 20), gating per section 5.2 of the tex. | Shares `G_Ti_minus` and `G(t)` with the C-index. |
 | `G_at()`, `G_at_minus()`, `inv_factor_gated()`, `pair_weight()`, `row_cif()` | src/tune_scores.cpp | C++ | static | current | Step-function G lookups (binary search), gated single-factor / pair weights, and the row-wise CIF (eq. 21) used by every metric. | |
 | `cpp_tune_scores()` | src/tune_scores.cpp | C++ | Rcpp | current | Scores J pairs on L metrics in one call from precomputed `lp`, `cumhaz`, G and gate; validates every dimension and range. | Metric names unknown to C++; new presets are added entirely in R. |
+| `ipcw_control()`, `print.bhcrr_ipcw_control` | R/tune_ipcw.r | R | yes | current | Settings for the censoring estimator: `cens_source`, `stabilize` ("none" / numeric gate / `ess_gate()`), `eps_keep`. | |
+| `ess_gate()`, `print.bhcrr_ess_gate` | R/tune_ipcw.r | R | yes | current | Marker: gate picked by the Kish ESS rule with `ess_frac`, `ess_min`. | |
+| `horizon_quantile()`, `horizon_ess()`, prints | R/tune_ipcw.r | R | yes | current | Horizon strategies (quantile of cause-1 times; latest cause-1 inside ESS gate). | `horizon_ess` is non-increasing in `ess_frac` on the tested data. |
+| `.ipcw_fit()` | R/tune_ipcw.r | R | no | current | Reverse KM step function, resolved gate, ESS and (for `ess_gate`) target / met flag for one evaluation set. | Caller decides whether rows are eval or training (`cens_source`). |
+| `.km_censoring_fit()` | R/tune_ipcw.r | R | no | current | Reverse KM via `survival::survfit`; identical to `ref_G()`. | |
+| `.G_at()`, `.G_at_minus()` | R/tune_ipcw.r | R | no | current | Vectorised `findInterval` lookups on `(G_times, G_values)`; G = 1 before the first step; `G(t-)` uses `left.open = TRUE`. | Match `ref_G_at` / `ref_G_at_minus`. |
+| `.ess()` | R/tune_ipcw.r | R | no | current | Kish ESS of gated cause-1 event weights (eq. ess). | |
+| `.ess_select()` | R/tune_ipcw.r | R | no | current | Smallest gate meeting the ESS target (candidates: 0 and distinct `G(T_i-)` of cause-1 events); max-ESS fallback with `ess_met = FALSE`. | |
+| `.resolve_horizon()` | R/tune_ipcw.r | R | no | current | Scalar or strategy to a numeric horizon on given rows (quantile / ESS). | Errors clearly when no cause-1 event is observed. |
 
 ## 5. Utilities
 
@@ -117,12 +126,6 @@ Status key
 | `bhcrr_resample_cv()`, `bhcrr_resample_boot()`, print | R/tune_resample.r | R | yes | Resampling specs |
 | `bhcrr_splits()`, print | R/tune_resample.r | R | yes | Materialise splits |
 | `.make_foldid()` | R/cv_helpers.r | R | no | Shared rsample fold logic |
-| `ipcw_control()` | R/tune_ipcw.r | R | yes | cens_source, stabilize, eps_keep |
-| `ess_gate()` | R/tune_ipcw.r | R | yes | Stabilization strategy: gate chosen by ESS target |
-| `horizon_quantile()`, `horizon_ess()` | R/tune_ipcw.r | R | yes | Horizon strategies |
-| `.ipcw_fit()` | R/tune_ipcw.r | R | no | Reverse KM step function, resolved gate, ESS for one evaluation set |
-| `.ess()` | R/tune_ipcw.r | R | no | Kish ESS of gated cause-1 event weights |
-| `.resolve_horizon()` | R/tune_ipcw.r | R | no | Scalar or strategy to a numeric horizon on given rows |
 | `.tune_metrics()` | R/tune_metrics.r | R | no | Registry: metric presets (competing, weights, truncate), direction, needs |
 | `.score_lp()` | R/tune_metrics.r | R | no | R front end to `cpp_tune_scores()` |
 | `bhcrr_score()` | R/tune_metrics.r | R | yes | Score one fit on new data |
@@ -140,3 +143,4 @@ Status key
 - 2026-12-02: design revised (Harrell classic, survival::concordance ties, fresh C++ in src/tune_scores.cpp, IPCW stabilization and ESS, horizon strategies and scope, collapse = not null and at most one PIP > 0.5, flexible select_policy). Planned list updated; src/cv_fastcrrp.cpp helpers marked legacy, not reused.
 - 2026-12-02: C++ scoring kernel implemented in `src/tune_scores.cpp` (`pair_cindex`, `ipcw_brier`, `cpp_tune_scores`, G lookups, `row_cif`). Moved from section 8 "Planned" to section 4 "Prediction and scoring" with status `current`; tests in `tests/testthat/test-tune-scores-cpp.R` and slow R references in `tests/testthat/helper-tune-scores-ref.R`.
 - 2026-12-02: `pair_weight()` (C++ and R reference) now gates on ANY factor, not just `G(T_i-)`: the Wolbers type-A weight is bounded by `gate^-2` even when a censoring time ties with `T_i`. Kernel `time_ties` becomes a parallel per-metric vector so a single call can score "wolbers" under both tie conventions; `.call_kernel` recycles a scalar to length L for back-compat. Added a tie-case regression test and J > 1 batching tests (all metrics in one call, gate binding and not).
+- 2026-12-02: R-level IPCW layer in `R/tune_ipcw.r`: `ipcw_control()`, `ess_gate()`, `horizon_quantile()`, `horizon_ess()` with validation and print methods; internal `.km_censoring_fit()`, `.G_at()`, `.G_at_minus()`, `.ess()`, `.ess_select()`, `.ipcw_fit()`, `.resolve_horizon()`. All outcome-only; identical to `ref_G` and the ref lookups the kernel tests pin against. Moved from section 8 "Planned" into section 4 "Prediction and scoring" with status `current`. Tests in `tests/testthat/test-tune-ipcw.R` include hand-worked ESS gate selection, a monotonicity check for `horizon_ess` vs `ess_frac`, and integration that feeds `.ipcw_fit()` output into `cpp_tune_scores()` and compares to `ref_cindex` / `ref_brier`.
