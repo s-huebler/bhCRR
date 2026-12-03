@@ -86,10 +86,12 @@ cpp_cv_cindex <- function(x_test_, coef_, time_test_, status_test_, tuning, eval
 #'   \code{G_times[k] <= t < G_times[k+1]}, and \eqn{\hat G(t) = 1} for
 #'   \code{t < G_times[1]}. Computed outside the kernel by
 #'   \code{.ipcw_fit()} and shared by every pair and metric.
-#' @param gate Numeric scalar in \eqn{[0, 1)}. A weight factor
+#' @param gate Numeric scalar in \eqn{[0, 1]}. A weight factor
 #'   \eqn{1/\hat G(v)} with \eqn{\hat G(v) <} \code{gate} collapses the
 #'   entire weight to \code{eps_keep}. \code{gate = 0} disables gating;
 #'   any zero factor then skips the pair/row (matches \code{wolbers_c}).
+#'   \code{gate = 1} keeps only events observed before the first
+#'   censoring time (the upper endpoint used by \code{.ess_select}).
 #' @param eps_keep Non-negative residual weight assigned to gated
 #'   factors.
 #' @param metric_names Character vector of length L; used only as the

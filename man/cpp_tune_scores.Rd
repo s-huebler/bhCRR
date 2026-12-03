@@ -52,10 +52,12 @@ also the evaluation time used by the \code{"cindex"} and
 \code{t < G_times[1]}. Computed outside the kernel by
 \code{.ipcw_fit()} and shared by every pair and metric.}
 
-\item{gate}{Numeric scalar in \eqn{[0, 1)}. A weight factor
+\item{gate}{Numeric scalar in \eqn{[0, 1]}. A weight factor
 \eqn{1/\hat G(v)} with \eqn{\hat G(v) <} \code{gate} collapses the
 entire weight to \code{eps_keep}. \code{gate = 0} disables gating;
-any zero factor then skips the pair/row (matches \code{wolbers_c}).}
+any zero factor then skips the pair/row (matches \code{wolbers_c}).
+\code{gate = 1} keeps only events observed before the first
+censoring time (the upper endpoint used by \code{.ess_select}).}
 
 \item{eps_keep}{Non-negative residual weight assigned to gated
 factors.}

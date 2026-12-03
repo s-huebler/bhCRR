@@ -1,9 +1,38 @@
+#' Baseline cumulative subdistribution hazard at supplied times
+#'
+#' Internal helper that returns the Breslow-type \eqn{\hat\Lambda_0(t)}
+#' at each element of \code{times}, computed from the stored Breslow
+#' jumps on \code{object$final_model_object} per eq:breslow of
+#' design/tuning-functions.tex.
+#'
+#' Each \code{times[k]} is evaluated as \code{sum(jumps[uftime <= t])}
+#' in the stored (non-sorted) order, exactly mirroring the sum
+#' \code{.predict_cif()} uses for a single time, so values are
+#' bit-identical. No cumulative sum over a sorted grid is taken, so
+#' two callers that disagree on the ordering of \code{times} still see
+#' identical per-time values.
+#'
+#' @param object A fitted \code{"ssl_psdh"} object.
+#' @param times Numeric vector of times.
+#' @return Numeric vector of length \code{length(times)}; 0 when no
+#'   Breslow jump occurs at or before a given time.
+#' @keywords internal
+.baseline_cumhaz <- function(object, times) {
+  jumps <- object$final_model_object$breslowJump[, 2]
+  uft   <- object$final_model_object$uftime
+  vapply(times, function(t) {
+    idx <- which(uft <= t)
+    if (length(idx) == 0L) 0 else sum(jumps[idx])
+  }, numeric(1))
+}
+
+
 #' CIF computation from a fitted ssl_psdh model
 #'
 #' Internal workhorse called by \code{\link{predict.ssl_psdh}}.  Forms the
 #' linear predictor from \code{object$final_model_object$coef}, accumulates
-#' the Breslow baseline cumulative hazard up to \code{prediction_time}, and
-#' returns subject-specific absolute risk via
+#' the Breslow baseline cumulative hazard up to \code{prediction_time} via
+#' \code{.baseline_cumhaz()}, and returns subject-specific absolute risk via
 #' \eqn{1 - \exp(-\hat{\Lambda}_0(t) \exp(\hat{\eta}_i))}.
 #'
 #' @param object A fitted \code{"ssl_psdh"} object.
@@ -13,30 +42,10 @@
 #' @return Numeric vector of length \eqn{m}.
 #' @keywords internal
 .predict_cif <- function(object, newx, prediction_time) {
-
-  # 1) Calculate linear predictor
   beta <- as.vector(object$final_model_object$coef)
-  lp <- as.vector(newx %*% beta)
-
-  # 2) Extract baseline cumulative hazard
-  # from fastCrrp: breslowJump (hazard increments) and uftime (event times)
-  base_haz_jumps <- object$final_model_object$breslowJump[, 2]
-  failure_times <- object$final_model_object$uftime
-
-  # Lambda_0(t) = Sum of jumps where time <= prediction_time
-  valid_indices <- which(failure_times <= prediction_time)
-
-  if (length(valid_indices) == 0) {
-    cum_base_haz <- 0
-  } else {
-    cum_base_haz <- sum(base_haz_jumps[valid_indices])
-  }
-
-  # 3) Calculate Absolute Risk (CIF)
-
-  predicted_risk <- 1 - exp(- cum_base_haz * exp(lp))
-
-  return(predicted_risk)
+  lp   <- as.vector(newx %*% beta)
+  cum_base_haz <- .baseline_cumhaz(object, prediction_time)
+  1 - exp(-cum_base_haz * exp(lp))
 }
 
 

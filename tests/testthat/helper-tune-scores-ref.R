@@ -1,9 +1,12 @@
 # Slow pure-R references for the cpp_tune_scores() kernel. Written
-# directly from the equations in design/tuning-functions.tex:
-#   - reverse Kaplan-Meier G:             eq. (14)
-#   - gated single-factor inverse weight: Section 5.2 (gate rule; gated event weights also in eq. (15))
-#   - pair-weight and C-index:            eqs. (16)-(19)
-#   - Brier score and IBS:                eqs. (20)-(21)
+# directly from the equations in design/tuning-functions.tex, found by
+# \label (never by counted number):
+#   - reverse Kaplan-Meier G:             eq:rkm
+#   - weight factors and gate rule:       def:factor and the following
+#                                         "Gate rule" paragraph (sec:ipcw)
+#   - pair-weight and C-index:            eq:Aij, eq:Bij, eq:pairw, eq:cindex
+#   - Brier score and IBS:                eq:brier, eq:ibs
+#   - row-wise CIF (per subject):         eq:rowcif
 # Nothing here is a translation of the C++; the C++ is tested against
 # these loops.
 #
@@ -67,7 +70,8 @@ ref_inv_factor <- function(factor, gate, eps_keep) {
 ref_pair_weight <- function(weights, is_A,
                             G_Ti_minus, G_Ti, G_Tj_minus,
                             gate, eps_keep) {
-  # Gate rule per design/tuning-functions.tex Section 5.2: with gate > 0
+  # Gate rule per design/tuning-functions.tex sec:ipcw (def:factor and
+  # the "Gate rule" paragraph): with gate > 0
   # the whole weight collapses to eps_keep when ANY factor is below
   # gate. The pair weight has two factors (wolbers A: G(T_i-), G(T_i);
   # wolbers B / uno B: G(T_i-), G(T_j-); uno A: G(T_i-) twice). Without
@@ -83,7 +87,8 @@ ref_pair_weight <- function(weights, is_A,
   if (a <= 0 || b <= 0) 0 else 1 / (a * b)
 }
 
-# General pairwise C-index (eqs. 16-19). Index conventions:
+# General pairwise C-index (eqs. eq:Aij, eq:Bij, eq:pairw, eq:cindex).
+# Index conventions:
 #   i -- index case (cause-1 event, optionally restricted by truncate).
 #   j -- comparison subject, j != i.
 # With .return_detail = TRUE, returns list(C, pairs) where `pairs` is a
@@ -162,8 +167,8 @@ ref_cindex <- function(time, status, risk, horizon,
   if (.return_detail) list(C = C, pairs = as.data.frame(rows)) else C
 }
 
-# IPCW cause-1 Brier at a single time t (eq. 20). i indexes rows of the
-# evaluation set.
+# IPCW cause-1 Brier at a single time t (eq:brier). i indexes rows of
+# the evaluation set.
 ref_brier <- function(time, status, risk_t, t,
                       G_times = NULL, G_values = NULL,
                       gate = 0, eps_keep = .Machine$double.eps) {
@@ -189,7 +194,7 @@ ref_brier <- function(time, status, risk_t, t,
   if (n_E == 0L) NA_real_ else total / n_E
 }
 
-# IBS (eq. 21). k indexes the trapezoid evaluation times; the row index
+# IBS (eq:ibs). k indexes the trapezoid evaluation times; the row index
 # of risk_matrix is i, the column is k.
 ref_ibs <- function(time, status, risk_matrix, eval_times,
                     G_times = NULL, G_values = NULL,

@@ -1,9 +1,10 @@
 // src/tune_scores.cpp
 //
 // Fresh scoring kernel for the bhCRR tuning stack. Implements the
-// general pairwise C-index (Section 7 of design/tuning-functions.tex),
-// the IPCW cause-1 Brier score and the integrated Brier score
-// (Section 8), and the row-wise CIF formula (Section 9, eq. 21).
+// general pairwise C-index (Section "Concordance" of
+// design/tuning-functions.tex, eqs. eq:Aij / eq:Bij / eq:pairw /
+// eq:cindex), the IPCW cause-1 Brier score (eq:brier) and the
+// integrated Brier score (eq:ibs), and the row-wise CIF (eq:rowcif).
 //
 // Independent of src/cv_fastcrrp.cpp, which remains the legacy
 // cv_fastCrrp_cpp()/wolbers_c() backend and is not referenced here.
@@ -83,8 +84,9 @@ static inline double pair_weight(const std::string& weights,
 }
 
 // ---------------------------------------------------------------------------
-// Pair-based C-index (equations 16-19). Risk is the per-row CIF at the
-// horizon; higher risk for the earlier cause-1 case is concordant.
+// Pair-based C-index (eqs. eq:Aij, eq:Bij, eq:pairw, eq:cindex). Risk
+// is the per-row CIF at the horizon; higher risk for the earlier
+// cause-1 case is concordant.
 // ---------------------------------------------------------------------------
 
 static double pair_cindex(const Rcpp::NumericVector& time,
@@ -117,8 +119,9 @@ static double pair_cindex(const Rcpp::NumericVector& time,
       const int    Dj = status[j];
 
       // Comparable indicators. A_ij and B_ij are mutually exclusive by
-      // construction (eq. 16-17): A is "i's event precedes j's time"; B
-      // is "j's competing event precedes or ties i's time" (keep only).
+      // construction (eqs. eq:Aij / eq:Bij): A is "i's event precedes
+      // j's time"; B is "j's competing event precedes or ties i's
+      // time" (keep only).
       bool is_A = false, is_B = false;
       if (Tj > Ti) {
         is_A = true;
@@ -151,9 +154,9 @@ static double pair_cindex(const Rcpp::NumericVector& time,
 }
 
 // ---------------------------------------------------------------------------
-// IPCW cause-1 Brier at a single time t (equation 20). risk_t[i] is the
-// per-row CIF F_hat(t | x_i); rows with NA predictions are excluded from
-// n_E (and from the sum).
+// IPCW cause-1 Brier at a single time t (eq:brier). risk_t[i] is the
+// per-row CIF F_hat(t | x_i); rows with NA predictions are excluded
+// from n_E (and from the sum).
 // ---------------------------------------------------------------------------
 
 static double ipcw_brier(const Rcpp::NumericVector& time,
@@ -174,7 +177,7 @@ static double ipcw_brier(const Rcpp::NumericVector& time,
     if (!R_finite(risk_t[i])) continue;
     n_E++;
     // Rows censored before t have weight 0 by construction and
-    // contribute nothing to the sum (equation 20, second indicator
+    // contribute nothing to the sum (eq:brier, second indicator
     // vanishes and the first requires D_i != 0).
     if (time[i] <= t && status[i] == 0) continue;
     const double factor = (time[i] <= t) ? G_Ti_minus[i] : G_t;
@@ -189,7 +192,7 @@ static double ipcw_brier(const Rcpp::NumericVector& time,
 }
 
 // ---------------------------------------------------------------------------
-// Row-wise CIF (equation 21): F(t | x) = 1 - exp(-H0(t) * exp(lp)).
+// Row-wise CIF (eq:rowcif): F(t | x) = 1 - exp(-H0(t) * exp(lp)).
 // Same operation order as R/predict.r:.predict_cif(). NA propagates.
 // ---------------------------------------------------------------------------
 
@@ -232,10 +235,12 @@ static inline double row_cif(double H0, double lp) {
 //'   \code{G_times[k] <= t < G_times[k+1]}, and \eqn{\hat G(t) = 1} for
 //'   \code{t < G_times[1]}. Computed outside the kernel by
 //'   \code{.ipcw_fit()} and shared by every pair and metric.
-//' @param gate Numeric scalar in \eqn{[0, 1)}. A weight factor
+//' @param gate Numeric scalar in \eqn{[0, 1]}. A weight factor
 //'   \eqn{1/\hat G(v)} with \eqn{\hat G(v) <} \code{gate} collapses the
 //'   entire weight to \code{eps_keep}. \code{gate = 0} disables gating;
 //'   any zero factor then skips the pair/row (matches \code{wolbers_c}).
+//'   \code{gate = 1} keeps only events observed before the first
+//'   censoring time (the upper endpoint used by \code{.ess_select}).
 //' @param eps_keep Non-negative residual weight assigned to gated
 //'   factors.
 //' @param metric_names Character vector of length L; used only as the
@@ -336,8 +341,8 @@ Rcpp::NumericMatrix cpp_tune_scores(const Rcpp::NumericVector& time,
                  k + 1);
   }
 
-  if (!R_finite(gate) || gate < 0.0 || gate >= 1.0)
-    Rcpp::stop("gate must lie in [0, 1).");
+  if (!R_finite(gate) || gate < 0.0 || gate > 1.0)
+    Rcpp::stop("gate must lie in [0, 1].");
   if (!R_finite(eps_keep) || eps_keep < 0.0)
     Rcpp::stop("eps_keep must be non-negative and finite.");
 

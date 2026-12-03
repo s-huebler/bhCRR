@@ -19,8 +19,8 @@ Numeric vector of length \eqn{m}.
 \description{
 Internal workhorse called by \code{\link{predict.ssl_psdh}}.  Forms the
 linear predictor from \code{object$final_model_object$coef}, accumulates
-the Breslow baseline cumulative hazard up to \code{prediction_time}, and
-returns subject-specific absolute risk via
+the Breslow baseline cumulative hazard up to \code{prediction_time} via
+\code{.baseline_cumhaz()}, and returns subject-specific absolute risk via
 \eqn{1 - \exp(-\hat{\Lambda}_0(t) \exp(\hat{\eta}_i))}.
 }
 \keyword{internal}

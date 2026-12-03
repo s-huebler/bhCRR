@@ -5,7 +5,7 @@ with its purpose and status. Update this file in the same commit as any change
 to a function listed here.
 
 Architecture: `design/tuning-architecture.md`.
-Last updated: 2026-12-02 (IPCW fit, ESS gate and horizon strategies landed).
+Last updated: 2026-12-02 (scoring front end: registry, eval times, bhcrr_score; gate = 1 accepted).
 
 Status key
 
@@ -67,8 +67,8 @@ Status key
 | `cpp_predict_risk()` | src/cv_fastcrrp.cpp | C++ | Rcpp (internal) | current | x_test %*% coef for a lambda path | |
 | `cpp_cv_cindex()` | src/cv_fastcrrp.cpp | C++ | Rcpp (internal) | current | C-index per lambda column, "normal" or "wolbers" | Backend of `cv_fastCrrp_cpp()`. |
 | `pair_cindex()` | src/tune_scores.cpp | C++ | static | current | General pairwise C-index indexed by competing (censor/keep) x weights (none/wolbers/uno) x truncate, with survival::concordance ties or optional strict ties (eqs. 16-19). | Written from scratch; not derived from `src/cv_fastcrrp.cpp`. |
-| `ipcw_brier()` | src/tune_scores.cpp | C++ | static | current | IPCW cause-1 Brier at a single time (eq. 20), gating per section 5.2 of the tex. | Shares `G_Ti_minus` and `G(t)` with the C-index. |
-| `G_at()`, `G_at_minus()`, `inv_factor_gated()`, `pair_weight()`, `row_cif()` | src/tune_scores.cpp | C++ | static | current | Step-function G lookups (binary search), gated single-factor / pair weights, and the row-wise CIF (eq. 21) used by every metric. | |
+| `ipcw_brier()` | src/tune_scores.cpp | C++ | static | current | IPCW cause-1 Brier at a single time (eq:brier), gating per the "Gate rule" paragraph of sec:ipcw (def:factor). | Shares `G_Ti_minus` and `G(t)` with the C-index. |
+| `G_at()`, `G_at_minus()`, `inv_factor_gated()`, `pair_weight()`, `row_cif()` | src/tune_scores.cpp | C++ | static | current | Step-function G lookups (binary search), gated single-factor / pair weights, and the row-wise CIF (eq:rowcif) used by every metric. | |
 | `cpp_tune_scores()` | src/tune_scores.cpp | C++ | Rcpp | current | Scores J pairs on L metrics in one call from precomputed `lp`, `cumhaz`, G and gate; validates every dimension and range. | Metric names unknown to C++; new presets are added entirely in R. |
 | `ipcw_control()`, `print.bhcrr_ipcw_control` | R/tune_ipcw.r | R | yes | current | Settings for the censoring estimator: `cens_source`, `stabilize` ("none" / numeric gate / `ess_gate()`), `eps_keep`. | |
 | `ess_gate()`, `print.bhcrr_ess_gate` | R/tune_ipcw.r | R | yes | current | Marker: gate picked by the Kish ESS rule with `ess_frac`, `ess_min`. | |
@@ -76,9 +76,16 @@ Status key
 | `.ipcw_fit()` | R/tune_ipcw.r | R | no | current | Reverse KM step function, resolved gate, ESS and (for `ess_gate`) target / met flag for one evaluation set. | Caller decides whether rows are eval or training (`cens_source`). |
 | `.km_censoring_fit()` | R/tune_ipcw.r | R | no | current | Reverse KM via `survival::survfit`; identical to `ref_G()`. | |
 | `.G_at()`, `.G_at_minus()` | R/tune_ipcw.r | R | no | current | Vectorised `findInterval` lookups on `(G_times, G_values)`; G = 1 before the first step; `G(t-)` uses `left.open = TRUE`. | Match `ref_G_at` / `ref_G_at_minus`. |
-| `.ess()` | R/tune_ipcw.r | R | no | current | Kish ESS of gated cause-1 event weights (eq. ess). | |
+| `.ess()` | R/tune_ipcw.r | R | no | current | Kish ESS of gated cause-1 event weights (eq:ess). | |
 | `.ess_select()` | R/tune_ipcw.r | R | no | current | Smallest gate meeting the ESS target (candidates: 0 and distinct `G(T_i-)` of cause-1 events); max-ESS fallback with `ess_met = FALSE`. | |
 | `.resolve_horizon()` | R/tune_ipcw.r | R | no | current | Scalar or strategy to a numeric horizon on given rows (quantile / ESS). | Errors clearly when no cause-1 event is observed. |
+| `.baseline_cumhaz()` | R/predict.r | R | no | current | Vectorised \eqn{\hat\Lambda_0(u_k)} from the stored Breslow jumps (eq:breslow), per time via `sum(jumps[uftime <= t])`. | Bit-identical to the old scalar-time `.predict_cif()` sum. |
+| `.predict_cif()` | R/predict.r | R | no | current | Per-subject CIF at one time (eq:rowcif) via `.baseline_cumhaz()`. | Scalar `prediction_time` only. |
+| `.tune_metrics()` | R/tune_metrics.r | R | no | current | Metric registry: `type`, `competing`, `weights`, `truncate`, `time_ties`, `direction`, `needs`. | Add a metric preset in one entry; `uno_cr` left unregistered on purpose. |
+| `.resolve_metrics()` | R/tune_metrics.r | R | no | current | Expands metric names to the parallel vectors the kernel accepts; honours a scalar `time_ties` override on C-index entries only. | |
+| `.tune_eval_times()` | R/tune_metrics.r | R | no | current | Returns the horizon alone unless an IBS-like metric needs a grid; otherwise `eval_times` (validated, horizon appended) or `eval_n` equally spaced points on `(0, horizon]`. | |
+| `.score_lp()` | R/tune_metrics.r | R | no | current | R driver that normalises `lp` and `cumhaz` shapes and calls `cpp_tune_scores()`. | Accepts `lp` vector / matrix; `cumhaz` K-vector / K x J matrix / K x J x M array. |
+| `bhcrr_score()` | R/tune_metrics.r | R | yes | current | Front end: resolve horizon, fit IPCW on `fit$y` or `newy`, build `eval_times`, compute `lp` and `cumhaz`, call `.score_lp()`; returns a named vector with `horizon`, `gate`, `ess`, `ess_met` attributes. | Single fit; pooled-CV scoring is done elsewhere. |
 
 ## 5. Utilities
 
@@ -126,10 +133,6 @@ Status key
 | `bhcrr_resample_cv()`, `bhcrr_resample_boot()`, print | R/tune_resample.r | R | yes | Resampling specs |
 | `bhcrr_splits()`, print | R/tune_resample.r | R | yes | Materialise splits |
 | `.make_foldid()` | R/cv_helpers.r | R | no | Shared rsample fold logic |
-| `.tune_metrics()` | R/tune_metrics.r | R | no | Registry: metric presets (competing, weights, truncate), direction, needs |
-| `.score_lp()` | R/tune_metrics.r | R | no | R front end to `cpp_tune_scores()` |
-| `bhcrr_score()` | R/tune_metrics.r | R | yes | Score one fit on new data |
-| `.baseline_cumhaz()` | R/predict.r | R | no | Vectorised H0(t) |
 | `bhcrr_collapse()` | R/tune_collapse.r | R | yes | Collapse diagnostics for one fit, optional lasso-equivalence check |
 | `.collapse_stats()` | R/tune_collapse.r | R | no | null / collapsed / adaptive and counts from beta, theta, s0, s1 |
 | `.tune_task()` | R/tune_worker.r | R | no | One parallel unit (split, or split x pair) |
@@ -144,3 +147,4 @@ Status key
 - 2026-12-02: C++ scoring kernel implemented in `src/tune_scores.cpp` (`pair_cindex`, `ipcw_brier`, `cpp_tune_scores`, G lookups, `row_cif`). Moved from section 8 "Planned" to section 4 "Prediction and scoring" with status `current`; tests in `tests/testthat/test-tune-scores-cpp.R` and slow R references in `tests/testthat/helper-tune-scores-ref.R`.
 - 2026-12-02: `pair_weight()` (C++ and R reference) now gates on ANY factor, not just `G(T_i-)`: the Wolbers type-A weight is bounded by `gate^-2` even when a censoring time ties with `T_i`. Kernel `time_ties` becomes a parallel per-metric vector so a single call can score "wolbers" under both tie conventions; `.call_kernel` recycles a scalar to length L for back-compat. Added a tie-case regression test and J > 1 batching tests (all metrics in one call, gate binding and not).
 - 2026-12-02: R-level IPCW layer in `R/tune_ipcw.r`: `ipcw_control()`, `ess_gate()`, `horizon_quantile()`, `horizon_ess()` with validation and print methods; internal `.km_censoring_fit()`, `.G_at()`, `.G_at_minus()`, `.ess()`, `.ess_select()`, `.ipcw_fit()`, `.resolve_horizon()`. All outcome-only; identical to `ref_G` and the ref lookups the kernel tests pin against. Moved from section 8 "Planned" into section 4 "Prediction and scoring" with status `current`. Tests in `tests/testthat/test-tune-ipcw.R` include hand-worked ESS gate selection, a monotonicity check for `horizon_ess` vs `ess_frac`, and integration that feeds `.ipcw_fit()` output into `cpp_tune_scores()` and compares to `ref_cindex` / `ref_brier`.
+- 2026-12-02: Scoring front end in `R/tune_metrics.r` (`.tune_metrics()` registry, `.resolve_metrics()`, `.tune_eval_times()`, `.score_lp()`, exported `bhcrr_score()`); `R/predict.r` gains `.baseline_cumhaz()` and refactors `.predict_cif()` onto it (bit-identical). Kernel validation now accepts `gate = 1` (the upper endpoint `.ess_select()` can return); test in `test-tune-scores-cpp.R` passes the `.ess_fixture` through `.ipcw_fit()` and `cpp_tune_scores()` and matches the references at that gate. Equation references in `src/tune_scores.cpp`, `tests/testthat/helper-tune-scores-ref.R` and this file switched from counted numbers to tex labels (eq:rkm, eq:ess, eq:pairw, eq:cindex, eq:brier, eq:ibs, eq:rowcif, def:factor); the previous "eq. 21" for the row-wise CIF corrected to eq:rowcif.

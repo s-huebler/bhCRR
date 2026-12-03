@@ -340,6 +340,63 @@ test_that("truncated C-index is NA when no cause-1 event falls at or before the 
   expect_true(is.na(out[1, 1]))
 })
 
+# ---- gate = 1 is accepted (ESS gate can hit the boundary) ------------------
+#
+# When every cause-1 event sits before the first censoring, .ess_select()
+# selects gate = 1, the upper endpoint of [0, 1]. The kernel's validation
+# must accept this value, and the resulting IPCW reference C-index / Brier
+# must match the pure-R loops at the same gate.
+test_that("cpp_tune_scores accepts gate = 1 from .ess_select", {
+  # Matches the .ess_fixture() from test-tune-ipcw.R:
+  time   <- c(1.0, 1.5, 2.0, 3.0, 4.0)
+  status <- c(1L,  1L,  0L,  0L,  1L)
+  n      <- length(time)
+  horizon <- 4
+  risk    <- c(0.70, 0.60, 0.30, 0.40, 0.55)
+
+  fit <- .ipcw_fit(time, status,
+                   ipcw_control(stabilize = ess_gate(0.1, 2L),
+                                eps_keep = 1e-10))
+  expect_equal(fit$gate, 1)
+  expect_true(isTRUE(fit$ess_met))
+
+  # Score a single pair with risk == CIF at horizon by picking H and lp
+  # so that 1 - exp(-H * exp(lp)) = risk. Here lp = log(-log(1-risk)/H).
+  H  <- 0.5
+  lp <- log(-log(1 - risk) / H)
+  lp_mat <- matrix(lp, n, 1)
+  cumhaz <- array(H, dim = c(1, 1, 1))
+
+  metrics <- list(name = c("wolbers", "brier"),
+                  type = c("cindex", "brier"),
+                  competing = c("keep", "censor"),
+                  weights   = c("wolbers", "none"),
+                  truncate  = c("yes", "no"),
+                  time_ties = c("survival", "survival"))
+  out <- cpp_tune_scores(
+    time = as.numeric(time), status = as.integer(status),
+    lp = lp_mat, cumhaz = cumhaz, row_model = rep(0L, n),
+    eval_times = horizon,
+    G_times = fit$G_times, G_values = fit$G_values,
+    gate = fit$gate, eps_keep = fit$eps_keep,
+    metric_names = metrics$name, metric_type = metrics$type,
+    competing    = metrics$competing, weights = metrics$weights,
+    truncate     = metrics$truncate,  time_ties = metrics$time_ties
+  )
+  expect_equal(unname(out[1, "wolbers"]),
+               ref_cindex(time, status, risk, horizon,
+                          competing = "keep", weights = "wolbers",
+                          truncate = "yes", time_ties = "survival",
+                          G_times = fit$G_times, G_values = fit$G_values,
+                          gate = fit$gate, eps_keep = fit$eps_keep),
+               tolerance = 1e-12)
+  expect_equal(unname(out[1, "brier"]),
+               ref_brier(time, status, risk, horizon,
+                         G_times = fit$G_times, G_values = fit$G_values,
+                         gate = fit$gate, eps_keep = fit$eps_keep),
+               tolerance = 1e-12)
+})
+
 # ---- Input validation ------------------------------------------------------
 
 test_that("cpp_tune_scores rejects malformed inputs with clear messages", {
@@ -410,7 +467,7 @@ test_that("cpp_tune_scores rejects malformed inputs with clear messages", {
   )
 
   # gate out of range
-  expect_error(call(gate = 1.0), "gate")
+  expect_error(call(gate = 1.5), "gate")
   expect_error(call(gate = -0.1), "gate")
 
   # negative eps_keep
