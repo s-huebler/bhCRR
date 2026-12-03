@@ -215,7 +215,9 @@ ipcw_control(
 - **ESS.** Over cause-1 events, w_i = G(T_i-)^-2 restricted to
   G(T_i-) >= g; ESS(g) = (sum w)^2 / sum w^2 (Kish). Target =
   max(ess_min, ceiling(ess_frac * d1)). `ess_gate()` picks the smallest g
-  with ESS(g) >= target; `horizon_ess()` reuses the same computation and
+  with ESS(g) >= target; when no candidate meets it (always when
+  d1 < ess_min) it uses the smallest maximiser of ESS and sets
+  `ess_met = FALSE`. A resolved gate can equal 1, so gates lie in [0, 1]; `horizon_ess()` reuses the same computation and
   returns the latest cause-1 event time with G(T-) >= g.
 - ESS is reported for every evaluation set (in `$fits` and `$eval`) whatever
   `stabilize` is, so weight instability is visible even when no gate is used.
@@ -457,7 +459,9 @@ Open (current default in brackets)
      `riskRegression::Score` when installed.
    - Gating: gate below min G gives the ungated result; eps_keep terms are
      present but negligible; ESS and the selected gate match a hand
-     computation; `horizon_ess` is monotone in `ess_frac`.
+     computation; `horizon_ess` is non-increasing in `ess_frac` and
+     `ess_min` (proved in `tuning-functions.tex`, Proposition "Monotonicity";
+     checked in `test-tune-ipcw.R`).
 2. Equivalence: `bhcrr_tune()` with `bhcrr_cv()`'s `foldid`,
    `bhcrr_tune_init("lasso_cv", chain = TRUE)`, `metrics = "wolbers"`,
    `time_ties = "strict"`, the same scalar horizon, `stabilize = "none"`,

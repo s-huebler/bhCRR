@@ -273,21 +273,21 @@ function). No mathematical content beyond this section.
 \section{Censoring weights}
 \label{sec:ipcw}
 
-\subsection{\fn{.ipcw\_fit()} \status{planned}: reverse Kaplan--Meier}
+\subsection{\fn{.ipcw\_fit()} and lookup helpers \status{current}: reverse Kaplan--Meier}
 On an evaluation set $\mathcal{E}$ (the test rows, all $n$ rows of a group for
 pooled CV, or the training rows when \fn{cens\_source = "train"}),
 \begin{equation}\label{eq:rkm}
 \Ghat(t)=\prod_{u\le t}\Big(1-\frac{\#\{i\in\mathcal E:\ T_i=u,\ D_i=0\}}{\#\{i\in\mathcal E:\ T_i\ge u\}}\Big),
 \end{equation}
 treating censoring as the event and any observed event (cause 1 or 2) as
-censored. $\Ghat(t^-)$ is the left limit. \fn{.ipcw\_fit()} returns the step
+censored. $\Ghat(t^-)$ is the left limit. \fn{.km\_censoring\_fit()} returns the step function from \fn{survival::survfit}; \fn{.G\_at()} and \fn{.G\_at\_minus()} evaluate $\Ghat(t)$ and $\Ghat(t^-)$, equal to $1$ before the first step. \fn{.ipcw\_fit()} returns the step
 function, the resolved gate and the ESS (below). The legacy C++ helper
 \fn{km\_censoring()} and \fn{wolbers\_c()} compute the same estimator
 \status{legacy}.
 \src{\citet{kaplan1958}; reverse Kaplan--Meier for the censoring distribution
 \citep{schemper1996}; its use for IPC weights \citep{gerds2006}.}
 
-\subsection{Weight gating (\fn{ipcw\_control(stabilize = g)}) \status{planned}}
+\subsection{Weight gating (\fn{ipcw\_control(stabilize = g)}) \status{current}}
 \begin{definition}[Weight factor]\label{def:factor}
 A \emph{factor} of an IPC weight is a value of $\Ghat$ whose reciprocal enters
 that weight. The pair weights in \eqref{eq:pairw} have two factors:
@@ -320,18 +320,29 @@ $\Ghat(T_i^-)$ twice; neither case can exceed the bound once $\Ghat(T_i^-)\ge g$
 \src{Adapted from the gated Uno weights of the \fn{randomForestSRC} vignette
 \citep{ishwaran2025uno}.}
 
-\subsection{\fn{.ess()} and \fn{ess\_gate()} \status{planned}}
+\subsection{\fn{.ess()}, \fn{.ess\_select()} and \fn{ess\_gate()} \status{current}}
 Over cause-1 events in $\mathcal E$ let $w_i(g)=\Ghat(T_i^-)^{-2}\,\I\{\Ghat(T_i^-)\ge g\}$.
-The Kish effective sample size and the target are
+The Kish effective sample size, the target, and the gate chosen by
+\fn{.ess\_select()} from the candidates
+$\mathcal G=\{0\}\cup\{\Ghat(T_i^-):D_i=1\}$ are
 \begin{equation}\label{eq:ess}
-\mathrm{ESS}(g)=\frac{\big(\sum_i w_i(g)\big)^2}{\sum_i w_i(g)^2},\qquad
-\mathrm{ESS}^{\ast}=\max\{\mathrm{ess\_min},\ \lceil \mathrm{ess\_frac}\cdot d_1\rceil\},
+\begin{aligned}
+\mathrm{ESS}(g)&=\frac{\big(\sum_i w_i(g)\big)^2}{\sum_i w_i(g)^2},\qquad
+\mathrm{ESS}^{\ast}=\max\{\mathrm{ess\_min},\ \lceil \mathrm{ess\_frac}\cdot d_1\rceil\},\\
+g^\ast&=\begin{cases}
+\min\{g\in\mathcal G:\mathrm{ESS}(g)\ge\mathrm{ESS}^\ast\} & \text{if this set is nonempty (\fn{ess\_met = TRUE})},\\[2pt]
+\min\arg\max_{g\in\mathcal G}\mathrm{ESS}(g) & \text{otherwise (\fn{ess\_met = FALSE})}.
+\end{cases}
+\end{aligned}
 \end{equation}
-and \fn{ess\_gate()} selects $g^\ast=\min\{g\in\{0\}\cup\{\Ghat(T_i^-)\}:
-\mathrm{ESS}(g)\ge\mathrm{ESS}^\ast\}$, equivalently dropping the largest
-weights until the target holds. Defaults $\mathrm{ess\_frac}=0.2$,
-$\mathrm{ess\_min}=20$. ESS at the chosen gate (at $g=0$ when no gate is used)
-is reported for every evaluation set.
+The first case is equivalent to dropping the largest weights, in order, until
+the target holds. The second case arises whenever $d_1<\mathrm{ess\_min}$, so
+the target is unattainable; the smallest maximiser is used. Defaults
+$\mathrm{ess\_frac}=0.2$, $\mathrm{ess\_min}=20$. The selected gate can equal
+$1$ (only events before the first censoring time keep their weight), so a
+resolved gate lies in $[0,1]$; a user-supplied numeric gate is restricted to
+$(0,1)$. ESS at the chosen gate (at $g=0$ when no gate is used) is reported
+for every evaluation set.
 \src{ESS \citep{kish1965}; target and selection rule from
 \citet{ishwaran2025uno}.}
 
@@ -339,18 +350,32 @@ is reported for every evaluation set.
 \section{Evaluation horizon}
 \label{sec:horizon}
 
-\subsection{\fn{horizon\_quantile()} \status{planned}}
+\subsection{\fn{horizon\_quantile()} \status{current}}
 $\tau=Q_q\big(\{T_i: D_i=1\}\big)$, the sample $q$ quantile (R type 7) of
 cause-1 times, default $q=0.5$. Replaces \fn{eval\_quantile}. Package
 convention; no source.
 
-\subsection{\fn{horizon\_ess()} \status{planned}}
+\subsection{\fn{horizon\_ess()} \status{current}}
 $\tau=\max\{T_i: D_i=1,\ \Ghat(T_i^-)\ge g^\ast\}$, with $g^\ast$ from
 \eqref{eq:ess}: the latest cause-1 time whose weight survives the ESS gate.
 \src{Defined in this package from the gate of \citet{ishwaran2025uno}, whose
 rule stabilises weights and was not designed to choose a horizon.}
 
-\subsection{Scope and \fn{.resolve\_horizon()}, \fn{.tune\_eval\_spec()} \status{planned}}
+\begin{proposition}[Monotonicity]\label{prop:ess-monotone}
+On fixed data, the horizon from \fn{horizon\_ess()} is non-increasing in
+$\mathrm{ess\_frac}$ and in $\mathrm{ess\_min}$.
+\end{proposition}
+\begin{proof}
+$\mathrm{ESS}^\ast$ is non-decreasing in both arguments. While the target is
+attainable, $\{g:\mathrm{ESS}(g)\ge\mathrm{ESS}^\ast\}$ shrinks as the target
+grows, so its minimum $g^\ast$ cannot decrease. Once the target exceeds
+$\max_g\mathrm{ESS}(g)$, $g^\ast$ is the smallest maximiser, which belongs to
+every attainable set and is therefore at least every attainable-case $g^\ast$.
+Finally $\tau$ is non-increasing in $g^\ast$, since raising the gate can only
+remove events from $\{T_i:\Ghat(T_i^-)\ge g^\ast\}$.
+\end{proof}
+
+\subsection{Scope: \fn{.resolve\_horizon()} \status{current}, \fn{.tune\_eval\_spec()} \status{planned}}
 Under \fn{horizon\_scope = "global"} the strategy is applied once to all $n$
 rows (outcomes only, no fitted model) and every split is scored at that
 $\tau$. Under \fn{"split"} it is applied to each $\mathcal I_s$ and split $s$
@@ -363,7 +388,7 @@ $u_K=\tau$.
 \section{Concordance}
 \label{sec:cindex}
 
-\subsection{\fn{pair\_cindex()} in \fn{src/tune\_scores.cpp} \status{planned}}
+\subsection{\fn{pair\_cindex()} in \fn{src/tune\_scores.cpp} \status{current}}
 A general pairwise C-index indexed by three factors: \emph{competing}
 $\in\{\text{censor},\text{keep}\}$, \emph{weights}
 $\in\{\text{none},\text{wolbers},\text{uno}\}$ and \emph{truncate}
@@ -374,7 +399,9 @@ $i\in\mathcal K$ and $j\neq i$ define the comparable-pair indicators
 A_{ij}&=\I(T_i<T_j)\;+\;\I(T_i=T_j,\ D_j=0)\;+\;\I(T_i=T_j,\ D_j=2,\ \text{competing}=\text{censor}),\label{eq:Aij}\\
 B_{ij}&=\I(T_j\le T_i,\ D_j=2,\ \text{competing}=\text{keep}).\label{eq:Bij}
 \end{align}
-Tied cause-1 times are not comparable. With \fn{time\_ties = "strict"}, the tie
+Tied cause-1 times are not comparable. The tie rule is set per metric (the
+kernel takes \fn{time\_ties} as a vector parallel to the requested metrics).
+With \fn{time\_ties = "strict"}, the tie
 terms in \eqref{eq:Aij} are dropped, so $A_{ij}=\I(T_i<T_j)$, which reproduces
 \fn{wolbers\_c()}. The pair weights are
 \begin{equation}\label{eq:pairw}
@@ -429,7 +456,7 @@ $\bX_{\text{test}}\hbeta(\lambda)$ over a lambda path.
 \section{Brier score and integrated Brier score}
 \label{sec:brier}
 
-\subsection{\fn{ipcw\_brier()} \status{planned}}
+\subsection{\fn{ipcw\_brier()} \status{current}}
 For an evaluation set $\mathcal E$ of size $n_{\mathcal E}$,
 \begin{equation}\label{eq:brier}
 \widehat{\mathrm{BS}}(t)=\frac1{n_{\mathcal E}}\sum_{i\in\mathcal E}\hat W_i(t)\big\{N_i^1(t)-\hF(t\mid\bx_i)\big\}^2,\qquad
@@ -440,7 +467,7 @@ Section~\ref{sec:ipcw}. Lower is better.
 \src{\citet{graf1999}; left-limit weights \citet{gerds2006}; competing-risks
 extension \citet{schoop2011}.}
 
-\subsection{Integrated Brier score \status{planned}}
+\subsection{Integrated Brier score \status{current}}
 \begin{equation}\label{eq:ibs}
 \widehat{\mathrm{IBS}}(\tau)=\frac1\tau\int_0^\tau\widehat{\mathrm{BS}}(t)\,dt
 \approx\frac1\tau\sum_{k=1}^K\frac{u_k-u_{k-1}}{2}\big\{\widehat{\mathrm{BS}}(u_k)+\widehat{\mathrm{BS}}(u_{k-1})\big\},
@@ -452,7 +479,7 @@ extension \citet{schoop2011}.}
 \section{Scoring kernel}
 \label{sec:kernel}
 
-\subsection{\fn{cpp\_tune\_scores()}, \fn{.score\_lp()}, \fn{bhcrr\_score()} \status{planned}}
+\subsection{\fn{cpp\_tune\_scores()} \status{current}; \fn{.score\_lp()}, \fn{bhcrr\_score()} \status{planned}}
 A fitted model is summarised on $\mathcal E$ by $\hat\eta_i$ and
 $\hLam(u_1),\dots,\hLam(u_K)$. When rows come from $M$ different models (pooled
 CV, one model per fold), $m(i)$ indexes the model that predicted row $i$ and
@@ -629,13 +656,14 @@ Function & File & Status & Section and source\\
 \fn{.LASSO\_fixed} & tune\_init.r & planned & Eq.~\eqref{eq:lasso}\\
 \fn{.zero\_init} & init\_methods.r & current & \ref{sec:init}\\
 \fn{bhcrr\_tune\_init}, \fn{.tune\_split\_init} & tune\_init.r & planned & \ref{sec:init}; \citet{friedman2010}\\
-\fn{ipcw\_control}, \fn{.ipcw\_fit} & tune\_ipcw.r & planned & Eq.~\eqref{eq:rkm}; \citet{kaplan1958,gerds2006}\\
-\fn{ess\_gate}, \fn{.ess} & tune\_ipcw.r & planned & Eq.~\eqref{eq:ess}; \citet{kish1965,ishwaran2025uno}\\
-\fn{horizon\_quantile}, \fn{horizon\_ess}, \fn{.resolve\_horizon} & tune\_ipcw.r & planned & \ref{sec:horizon}\\
+\fn{ipcw\_control}, \fn{.ipcw\_fit}, \fn{.km\_censoring\_fit}, \fn{.G\_at}, \fn{.G\_at\_minus} & tune\_ipcw.r & current & Eq.~\eqref{eq:rkm}; \citet{kaplan1958,gerds2006}\\
+\fn{ess\_gate}, \fn{.ess}, \fn{.ess\_select} & tune\_ipcw.r & current & Eq.~\eqref{eq:ess}; \citet{kish1965,ishwaran2025uno}\\
+\fn{horizon\_quantile}, \fn{horizon\_ess}, \fn{.resolve\_horizon} & tune\_ipcw.r & current & \ref{sec:horizon}; Prop.~\ref{prop:ess-monotone}\\
 \fn{.tune\_eval\_spec} & tune.r & planned & \ref{sec:horizon}\\
-\fn{pair\_cindex} & tune\_scores.cpp & planned & Eq.~\eqref{eq:cindex}; \citet{harrell1996,wolbers2014,uno2011}\\
-\fn{ipcw\_brier} & tune\_scores.cpp & planned & Eqs.~\eqref{eq:brier}, \eqref{eq:ibs}; \citet{graf1999,schoop2011}\\
-\fn{cpp\_tune\_scores}, \fn{.score\_lp}, \fn{bhcrr\_score} & tune\_scores.cpp, tune\_metrics.r & planned & \ref{sec:kernel}\\
+\fn{pair\_cindex} & tune\_scores.cpp & current & Eq.~\eqref{eq:cindex}; \citet{harrell1996,wolbers2014,uno2011}\\
+\fn{ipcw\_brier} & tune\_scores.cpp & current & Eqs.~\eqref{eq:brier}, \eqref{eq:ibs}; \citet{graf1999,schoop2011}\\
+\fn{cpp\_tune\_scores} & tune\_scores.cpp & current & \ref{sec:kernel}\\
+\fn{.score\_lp}, \fn{bhcrr\_score} & tune\_metrics.r & planned & \ref{sec:kernel}\\
 \fn{.tune\_metrics} & tune\_metrics.r & planned & \ref{sec:cindex} presets\\
 \fn{wolbers\_c} & wolbers\_c.r & legacy & \ref{sec:cindex}; \citet{wolbers2014}\\
 \fn{km\_censoring}, \fn{cpp\_km\_censoring} & cv\_fastcrrp.cpp & legacy & Eq.~\eqref{eq:rkm}\\
